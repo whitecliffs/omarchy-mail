@@ -656,6 +656,19 @@ pub fn apply_pending_restore(locations: &Locations) -> io::Result<Option<String>
     }
     move_path(&staging.join("data"), &locations.data)?;
     security::ensure_private_dir(&locations.data)?;
+    // Where passwords live in a file (Android), the restored ones were written
+    // when the backup was staged, so carry that file over from the old data.
+    let secrets = recovery
+        .join("data")
+        .join(crate::mail::secret_store::file_store::FILE_NAME);
+    if secrets.is_file() {
+        move_path(
+            &secrets,
+            &locations
+                .data
+                .join(crate::mail::secret_store::file_store::FILE_NAME),
+        )?;
+    }
     if staging.join("config").is_dir() {
         security::ensure_private_dir(&locations.config)?;
         for file in ["preferences.json", "oauth.json"] {
@@ -807,8 +820,12 @@ mod tests {
                 .is_empty()
         );
 
+        // On Android the staged passwords sit in the data folder's secrets file.
+        fs::write(target.data.join("secrets.bin"), b"sealed").unwrap();
+
         let notice = apply_pending_restore(&target).unwrap().unwrap();
         assert!(notice.contains("1 account"));
+        assert_eq!(fs::read(target.data.join("secrets.bin")).unwrap(), b"sealed");
         assert!(!target.staging().exists());
         let restored = Database::open(&target.data).unwrap();
         assert_eq!(

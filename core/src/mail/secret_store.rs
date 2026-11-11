@@ -60,6 +60,8 @@ pub mod file_store {
     static KEY: OnceLock<[u8; 32]> = OnceLock::new();
     static LOCK: Mutex<()> = Mutex::new(());
     const MAGIC: &[u8; 8] = b"OMSECRT1";
+    /// The file's name inside the data folder.
+    pub const FILE_NAME: &str = "secrets.bin";
 
     /// Supplies the encryption key (once, at start-up).
     pub fn set_key(key: [u8; 32]) {
@@ -67,7 +69,7 @@ pub mod file_store {
     }
 
     fn path() -> PathBuf {
-        crate::paths::data_dir().join("secrets.bin")
+        crate::paths::data_dir().join(FILE_NAME)
     }
 
     fn cipher() -> Result<ChaCha20Poly1305, CredentialError> {
