@@ -39,6 +39,15 @@ struct MainView: View {
             }
         }
         .safeAreaInset(edge: .bottom) { StatusBar() }
+        .onOpenURL { url in
+            // mailto: links (when Omarchy Mail is the default mail app) open a composer.
+            guard url.scheme?.lowercased() == "mailto",
+                  let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+            let query = { (name: String) in parts.queryItems?.first { $0.name.lowercased() == name }?.value ?? "" }
+            openWindow(id: "compose", value: ComposeRequest.prefill(ComposePrefill(
+                to: [parts.path, query("to")].filter { !$0.isEmpty }.joined(separator: ", "),
+                cc: query("cc"), bcc: query("bcc"), subject: query("subject"), body: query("body"))))
+        }
         .task {
             await model.start()
             await Shots.run(model: model, openWindow: openWindow, openSettings: openSettings)
