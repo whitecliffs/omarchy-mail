@@ -1,0 +1,37 @@
+[package]
+name = "omarchy-mail-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Platform-independent core of Omarchy Mail"
+license = "MIT"
+repository = "https://github.com/whitecliffs/omarchy-mail"
+
+[dependencies]
+ammonia = "4.1"
+argon2 = "0.5"
+async-channel = "2.5"
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", features = ["stream"] }
+chrono = { version = "0.4", features = ["clock", "serde"] }
+flate2 = "1"
+imap = "2.4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "native-tls"] }
+mailparse = "0.15"
+native-tls = "0.2"
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+url = "2.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"

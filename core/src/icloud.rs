@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::Write,
-    path::PathBuf,
     process::{Command, Stdio},
 };
 
@@ -86,14 +85,10 @@ pub fn summary(service: &str, snapshot: &Snapshot) -> String {
     text
 }
 
-pub(crate) fn worker(request: Value) -> Result<Value, String> {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        });
-    let worker_source = include_str!("../scripts/icloud_worker.py");
-    let python = data.join("omarchy-mail/icloud-venv/bin/python");
+pub fn worker(request: Value) -> Result<Value, String> {
+    let data = crate::paths::data_dir();
+    let worker_source = include_str!("../../scripts/icloud_worker.py");
+    let python = data.join("icloud-venv/bin/python");
     let mut command = if python.is_file() {
         let mut command = Command::new(python);
         command.args(["-c", worker_source]);

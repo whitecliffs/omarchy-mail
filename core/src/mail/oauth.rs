@@ -84,7 +84,7 @@ pub enum OAuthError {
     #[error("OAuth is not available for this email provider")]
     UnsupportedProvider,
     #[error(
-        "{provider} sign-in needs a registered desktop client ID; set {environment} or add it to ~/.config/omarchy-mail/oauth.json"
+        "{provider} sign-in needs a registered desktop client ID; set {environment} or add it to oauth.json in the Omarchy Mail settings folder"
     )]
     ClientIdMissing {
         provider: &'static str,
@@ -333,7 +333,7 @@ fn parse_token_response(body: String) -> Result<OAuthTokens, OAuthError> {
     })
 }
 
-pub(crate) fn http_post_form(endpoint: &str, form: &str) -> Result<String, OAuthError> {
+pub fn http_post_form(endpoint: &str, form: &str) -> Result<String, OAuthError> {
     let endpoint = Url::parse(endpoint)?;
     if endpoint.scheme() != "https" {
         return Err(OAuthError::Authorization(
@@ -494,10 +494,7 @@ fn compact_error_body(body: &str) -> String {
 }
 
 fn config_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|home| home.join("omarchy-mail").join("oauth.json"))
+    Some(crate::paths::config_dir().join("oauth.json"))
 }
 
 fn unix_now() -> i64 {

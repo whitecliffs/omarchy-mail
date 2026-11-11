@@ -3746,7 +3746,7 @@ fn sync_all(state: Rc<AppState>, notify: bool) {
                 && report.new_messages > 0
                 && notifications_allowed(&state, report.account_id)
             {
-                crate::mail::sync::notify_new_mail(
+                crate::notify::notify_new_mail(
                     &report.email,
                     report.new_messages,
                     report.newest_message.as_ref(),
@@ -3857,7 +3857,7 @@ fn listen_for_monitor_reports(
                 && report.error.is_none()
                 && notifications_allowed(&state, report.account_id);
             if should_notify {
-                mail::sync::notify_new_mail(
+                crate::notify::notify_new_mail(
                     &report.email,
                     report.new_messages,
                     report.newest_message.as_ref(),

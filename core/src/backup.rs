@@ -49,17 +49,10 @@ pub struct Locations {
 
 impl Locations {
     pub fn current() -> Self {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let xdg = |name: &str, fallback: &str| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(fallback))
-                .join("omarchy-mail")
-        };
         Self {
-            data: xdg("XDG_DATA_HOME", ".local/share"),
-            config: xdg("XDG_CONFIG_HOME", ".config"),
-            cache: xdg("XDG_CACHE_HOME", ".cache"),
+            data: crate::paths::data_dir(),
+            config: crate::paths::config_dir(),
+            cache: crate::paths::cache_dir(),
         }
     }
 

@@ -35,12 +35,7 @@ pub fn normalize_url(value: &str) -> Result<String, String> {
 }
 
 fn cache_path(subscription: &Subscription) -> PathBuf {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        });
-    data.join("omarchy-mail/subscriptions").join(format!(
+    crate::paths::data_dir().join("subscriptions").join(format!(
         "{:x}.json",
         Sha256::digest(subscription.url.as_bytes())
     ))
@@ -63,7 +58,14 @@ pub fn refresh(subscription: &Subscription) -> Result<usize, String> {
     let path = cache_path(subscription);
     let save = || -> Result<(), Box<dyn std::error::Error>> {
         security::ensure_private_dir(path.parent().unwrap())?;
-        let temporary = path.with_extension(format!("{}.tmp", glib::uuid_string_random()));
+        let temporary = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
         fs::write(&temporary, serde_json::to_vec(&events)?)?;
         security::set_private_file_permissions(&temporary)?;
         fs::rename(temporary, &path)?;

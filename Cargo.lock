@@ -451,6 +451,16 @@ dependencies = [
 
 [[package]]
 name = "core-foundation"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
+name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
@@ -1433,6 +1443,8 @@ dependencies = [
  "dbus-secret-service",
  "log",
  "secret-service",
+ "security-framework 2.11.1",
+ "security-framework 3.7.0",
  "zeroize",
 ]
 
@@ -1657,7 +1669,7 @@ dependencies = [
  "openssl-probe",
  "openssl-sys",
  "schannel",
- "security-framework",
+ "security-framework 3.7.0",
  "security-framework-sys",
  "tempfile",
 ]
@@ -1836,6 +1848,25 @@ dependencies = [
 name = "omarchy-mail"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "chrono",
+ "gio",
+ "glib",
+ "gtk4",
+ "libadwaita",
+ "notify-rust",
+ "omarchy-mail-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+ "webkit6",
+]
+
+[[package]]
+name = "omarchy-mail-core"
+version = "0.1.0"
+dependencies = [
  "ammonia",
  "argon2",
  "async-channel",
@@ -1843,16 +1874,11 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "flate2",
- "gio",
- "glib",
- "gtk4",
  "imap",
  "keyring",
  "lettre",
- "libadwaita",
  "mailparse",
  "native-tls",
- "notify-rust",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1861,7 +1887,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "url",
- "webkit6",
 ]
 
 [[package]]
@@ -2307,12 +2332,25 @@ dependencies = [
 
 [[package]]
 name = "security-framework"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
+dependencies = [
+ "bitflags 2.13.1",
+ "core-foundation 0.9.4",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags 2.13.1",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",

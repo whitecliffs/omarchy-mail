@@ -182,10 +182,7 @@ pub fn save(preferences: &Preferences) -> io::Result<()> {
 }
 
 fn path() -> Option<PathBuf> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config_home.join("omarchy-mail").join("preferences.json"))
+    Some(crate::paths::config_dir().join("preferences.json"))
 }
 
 /// Scheduled encrypted backups. The passphrase lives in the keyring.

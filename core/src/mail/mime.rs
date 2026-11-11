@@ -5,7 +5,6 @@ use base64::Engine;
 use mailparse::{MailHeaderMap, ParsedMail, parse_mail};
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -1084,13 +1083,7 @@ pub fn html_to_pango(html: &str) -> String {
 /// still useful when the disposable cache is unavailable, and a later sync
 /// can repopulate missing files.
 pub fn cache_attachments(message_id: i64, attachments: &[Attachment]) -> Vec<AttachmentInfo> {
-    let cache_home = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
-        });
-    let directory = cache_home
-        .join("omarchy-mail")
+    let directory = crate::paths::cache_dir()
         .join("attachments")
         .join(message_id.to_string());
     let directory_available = security::ensure_private_dir(&directory).is_ok();
@@ -1123,12 +1116,28 @@ pub fn cache_attachments(message_id: i64, attachments: &[Attachment]) -> Vec<Att
         .collect()
 }
 
+/// Escapes text for Pango/XML markup.
+fn markup_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 fn append_pango_text(output: &mut String, text: &str) {
     if text.is_empty() {
         return;
     }
     let decoded = decode_entities(text);
-    output.push_str(&glib::markup_escape_text(&decoded));
+    output.push_str(&markup_escape(&decoded));
 }
 
 fn append_pango_tag(output: &mut String, raw_tag: &str, link_open: &mut bool) {
@@ -1172,7 +1181,7 @@ fn append_pango_tag(output: &mut String, raw_tag: &str, link_open: &mut bool) {
         "a" => {
             if let Some(href) = href_from_tag(tag) {
                 output.push_str("<a href=\"");
-                output.push_str(&glib::markup_escape_text(&href));
+                output.push_str(&markup_escape(&href));
                 output.push_str("\">");
                 *link_open = true;
             }

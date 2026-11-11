@@ -71,12 +71,7 @@ pub struct Database {
 
 impl Database {
     pub fn open_default() -> Result<Self> {
-        let data_home = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-            });
-        Self::open(data_home.join("omarchy-mail"))
+        Self::open(crate::paths::data_dir())
     }
 
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
