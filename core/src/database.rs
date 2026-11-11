@@ -292,7 +292,18 @@ impl Database {
     pub fn upsert_folders(&self, folders: &[MailFolder]) -> Result<()> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
+        let mut renamed = Vec::new();
         for folder in folders {
+            let previous: Option<String> = transaction
+                .query_row(
+                    "SELECT name FROM folders WHERE account_id = ?1 AND remote_name = ?2",
+                    params![folder.account_id, folder.remote_name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if previous.as_deref().is_some_and(|name| name != folder.name) {
+                renamed.push((folder.account_id, previous.unwrap_or_default()));
+            }
             transaction.execute(
                 "INSERT INTO folders(account_id, name, remote_name, kind, unread_count)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -305,6 +316,15 @@ impl Database {
                     folder.kind,
                     folder.unread_count,
                 ],
+            )?;
+        }
+        // A mailbox that changed role (e.g. an old "Trash" that is not the
+        // server's real Trash) may have been cached together with another
+        // one; drop those cached copies so they are fetched again cleanly.
+        for (account_id, name) in renamed {
+            transaction.execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND folder = ?2",
+                params![account_id, name],
             )?;
         }
         transaction.commit()?;
@@ -1475,6 +1495,11 @@ impl Database {
         source_folder: &str,
         target_folder: &str,
     ) -> Result<()> {
+        // Moving a message to the folder it is already in changes nothing and
+        // must not leave a queued server action that can never apply.
+        if source_folder.eq_ignore_ascii_case(target_folder) {
+            return Ok(());
+        }
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let changed = transaction.execute(

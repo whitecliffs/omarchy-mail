@@ -2681,47 +2681,7 @@ fn start_empty_trash(
         let mut emptied_accounts = Vec::new();
         let mut errors = Vec::new();
         for account in accounts {
-            let result: Result<(), String> = (|| {
-                let account_id = account
-                    .id
-                    .ok_or_else(|| "This account has no local identity yet.".to_string())?;
-                let auth = mail::credentials::load_auth_material(
-                    &account.email,
-                    "imap",
-                    &account.incoming.auth,
-                )
-                .map_err(|error| {
-                    mail::credentials::friendly_load_error("IMAP", &account.incoming.auth, &error)
-                })?;
-
-                let actions = database
-                    .pending_actions(account_id)
-                    .map_err(|error| format!("Couldn’t load queued changes: {error}"))?;
-                if !actions.is_empty() {
-                    let applied =
-                        mail::imap::reconcile_actions(&account, &auth, &actions, &folders)
-                            .map_err(|error| format!("Couldn’t finish queued changes: {error}"))?;
-                    if applied.len() != actions.len() {
-                        return Err(
-                            "Some queued changes could not be reconciled; reconnect and try again."
-                                .into(),
-                        );
-                    }
-                    for action_id in applied {
-                        database
-                            .delete_pending_action(action_id)
-                            .map_err(|error| format!("Couldn’t clear queued change: {error}"))?;
-                    }
-                }
-
-                let remote_name = remote_trash_name(&folders, account_id);
-                mail::imap::empty_trash(&account, &auth, &remote_name)
-                    .map_err(|error| format!("Couldn’t empty Trash: {error}"))?;
-                database
-                    .delete_messages_in_folder(account_id, "Trash")
-                    .map_err(|error| format!("Couldn’t clear the local Trash cache: {error}"))?;
-                Ok(())
-            })();
+            let result = mail::sync::empty_trash(&account, &database, &folders);
             match result {
                 Ok(()) => {
                     if let Some(account_id) = account.id {
@@ -3088,18 +3048,6 @@ fn default_remote_folder(local_name: &str) -> &str {
         "Trash" => "Trash",
         other => other,
     }
-}
-
-fn remote_trash_name(folders: &[MailFolder], account_id: i64) -> String {
-    folders
-        .iter()
-        .find(|folder| {
-            folder.account_id == account_id
-                && (folder.kind.eq_ignore_ascii_case("trash")
-                    || folder.name.eq_ignore_ascii_case("Trash"))
-        })
-        .map(|folder| folder.remote_name.clone())
-        .unwrap_or_else(|| default_remote_folder("Trash").to_string())
 }
 
 fn start_message_search(state: &Rc<AppState>, query: &str) {

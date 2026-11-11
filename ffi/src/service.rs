@@ -770,54 +770,7 @@ pub fn call(request: Value) -> Result<Value> {
                 if only.is_some_and(|id| id != account_id) {
                     continue;
                 }
-                let result: Result<()> = (|| {
-                    let auth = mail::credentials::load_auth_material(
-                        &account.email,
-                        "imap",
-                        &account.incoming.auth,
-                    )
-                    .map_err(|error| {
-                        mail::credentials::friendly_load_error(
-                            "IMAP",
-                            &account.incoming.auth,
-                            &error,
-                        )
-                    })?;
-                    let actions = database
-                        .pending_actions(account_id)
-                        .map_err(|e| e.to_string())?;
-                    if !actions.is_empty() {
-                        let applied =
-                            mail::imap::reconcile_actions(&account, &auth, &actions, &folders)
-                                .map_err(|e| format!("Couldn’t finish queued changes: {e}"))?;
-                        if applied.len() != actions.len() {
-                            return Err(
-                                "Some queued changes could not be finished; try again when online."
-                                    .into(),
-                            );
-                        }
-                        for id in applied {
-                            database
-                                .delete_pending_action(id)
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    let trash = folders
-                        .iter()
-                        .find(|f| {
-                            f.account_id == account_id
-                                && (f.kind.eq_ignore_ascii_case("trash")
-                                    || f.name.eq_ignore_ascii_case("Trash"))
-                        })
-                        .map(|f| f.remote_name.clone())
-                        .unwrap_or_else(|| "Trash".into());
-                    mail::imap::empty_trash(&account, &auth, &trash)
-                        .map_err(|e| format!("Couldn’t empty Trash: {e}"))?;
-                    database
-                        .delete_messages_in_folder(account_id, "Trash")
-                        .map_err(|e| e.to_string())?;
-                    Ok(())
-                })();
+                let result = mail::sync::empty_trash(&account, &database, &folders);
                 match result {
                     Ok(()) => emptied += 1,
                     Err(error) => errors.push(format!("{}: {error}", account.email)),

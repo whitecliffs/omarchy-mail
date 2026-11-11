@@ -834,12 +834,14 @@ fn sync_client<T: Read + Write>(
 ) -> Result<SyncSnapshot, ImapError> {
     let mut session = authenticate(client, account, auth)?;
     let mut folders = if discover_folders {
-        session
-            .list(None, Some("*"))
-            .map_err(|error| ImapError::Protocol(error.to_string()))?
-            .into_iter()
-            .filter_map(remote_folder)
-            .collect::<Vec<_>>()
+        assign_folder_kinds(
+            session
+                .list(None, Some("*"))
+                .map_err(|error| ImapError::Protocol(error.to_string()))?
+                .iter()
+                .filter_map(remote_folder)
+                .collect::<Vec<_>>(),
+        )
     } else {
         Vec::new()
     };
@@ -926,7 +928,8 @@ fn fetch_message_client<T: Read + Write>(
     Ok(message.flatten())
 }
 
-fn remote_folder(folder: &Name) -> Option<RemoteFolder> {
+/// A listed mailbox plus its RFC 6154 special-use kind, if the server says.
+fn remote_folder(folder: &Name) -> Option<(RemoteFolder, Option<&'static str>)> {
     if folder
         .attributes()
         .iter()
@@ -934,14 +937,142 @@ fn remote_folder(folder: &Name) -> Option<RemoteFolder> {
     {
         return None;
     }
+    let special = folder
+        .attributes()
+        .iter()
+        .find_map(|attribute| match attribute {
+            NameAttribute::Custom(value) => special_use_kind(value),
+            _ => None,
+        });
     let remote_name = folder.name().to_string();
     let (name, kind) = classify_folder(&remote_name);
-    Some(RemoteFolder {
-        name,
-        remote_name,
-        kind,
-        unread_count: 0,
-    })
+    Some((
+        RemoteFolder {
+            name,
+            remote_name,
+            kind,
+            unread_count: 0,
+        },
+        special,
+    ))
+}
+
+fn special_use_kind(attribute: &str) -> Option<&'static str> {
+    match attribute.to_ascii_lowercase().as_str() {
+        "\\trash" => Some("trash"),
+        "\\sent" => Some("sent"),
+        "\\drafts" => Some("drafts"),
+        "\\junk" => Some("spam"),
+        "\\archive" | "\\all" => Some("archive"),
+        _ => None,
+    }
+}
+
+fn standard_name(kind: &str) -> &'static str {
+    match kind {
+        "sent" => "Sent",
+        "drafts" => "Drafts",
+        "archive" => "Archive",
+        "trash" => "Trash",
+        "spam" => "Spam",
+        _ => "Inbox",
+    }
+}
+
+/// Gives each standard role (Sent, Trash, …) to exactly one mailbox. A
+/// server-marked special-use folder wins; otherwise the most conventional
+/// name does. Other look-alikes (e.g. an old "Trash" next to iCloud's real
+/// "Deleted Messages") become ordinary folders with distinct names, so they
+/// are never mixed into the standard folder.
+pub fn assign_folder_kinds(listed: Vec<(RemoteFolder, Option<&'static str>)>) -> Vec<RemoteFolder> {
+    const PREFERENCE: &[(&str, &[&str])] = &[
+        (
+            "trash",
+            &[
+                "trash",
+                "deleted messages",
+                "bin",
+                "deleted items",
+                "deleted",
+            ],
+        ),
+        (
+            "sent",
+            &["sent", "sent messages", "sent mail", "sent items"],
+        ),
+        ("spam", &["junk", "spam", "junk e-mail", "bulk mail"]),
+        ("drafts", &["drafts", "draft"]),
+        ("archive", &["archive", "all mail"]),
+    ];
+    let mut folders = listed
+        .iter()
+        .map(|(folder, special)| {
+            let mut folder = folder.clone();
+            if let Some(kind) = special {
+                folder.kind = (*kind).into();
+                folder.name = standard_name(kind).into();
+            }
+            folder
+        })
+        .collect::<Vec<_>>();
+    for (kind, preferred) in PREFERENCE {
+        let members = (0..folders.len())
+            .filter(|&i| folders[i].kind == *kind)
+            .collect::<Vec<_>>();
+        if members.len() < 2 {
+            continue;
+        }
+        let leaf = |i: usize| {
+            folders[i]
+                .remote_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        let winner = members
+            .iter()
+            .copied()
+            .find(|&i| listed[i].1 == Some(*kind))
+            .or_else(|| {
+                preferred
+                    .iter()
+                    .find_map(|name| members.iter().copied().find(|&i| leaf(i) == *name))
+            })
+            .unwrap_or(members[0]);
+        for i in members.into_iter().filter(|&i| i != winner) {
+            folders[i].kind = "custom".into();
+            folders[i].name = folders[i]
+                .remote_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&folders[i].remote_name)
+                .to_string();
+        }
+    }
+    // Keep local names unique: a demoted "Trash" becomes "Trash folder".
+    for i in 0..folders.len() {
+        if folders[i].kind != "custom" {
+            continue;
+        }
+        let base = folders[i].name.clone();
+        let mut candidate = base.clone();
+        let mut attempt = 1;
+        while folders
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != i && other.name.eq_ignore_ascii_case(&candidate))
+        {
+            candidate = if attempt == 1 {
+                format!("{base} folder")
+            } else {
+                format!("{base} folder {attempt}")
+            };
+            attempt += 1;
+        }
+        folders[i].name = candidate;
+    }
+    folders
 }
 
 pub fn classify_folder(remote_name: &str) -> (String, String) {
@@ -1111,6 +1242,131 @@ mod tests {
             found
                 .iter()
                 .all(|m| m.folder == "Inbox" && m.remote_uid.is_some())
+        );
+    }
+
+    #[test]
+    #[ignore = "Read-only LIST of an account's folders (OMARCHY_MAIL_LIST_ACCOUNT=email); uses its keyring credential"]
+    fn live_list_folder_attributes() {
+        let Ok(email) = std::env::var("OMARCHY_MAIL_LIST_ACCOUNT") else {
+            return;
+        };
+        let database = crate::database::Database::open_default().unwrap();
+        let account = database
+            .load_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.email == email)
+            .unwrap();
+        let auth = crate::mail::credentials::load_auth_material(
+            &account.email,
+            "imap",
+            &account.incoming.auth,
+        )
+        .unwrap();
+        let tls = TlsConnector::builder().build().unwrap();
+        let client = imap::connect(
+            (account.incoming.hostname.as_str(), account.incoming.port),
+            &account.incoming.hostname,
+            &tls,
+        )
+        .unwrap();
+        let mut session = authenticate(client, &account, &auth).unwrap();
+        for name in session.list(None, Some("*")).unwrap().iter() {
+            eprintln!("{:<40} {:?}", name.name(), name.attributes());
+        }
+        let _ = session.logout();
+    }
+
+    fn listed(remote: &str, special: Option<&'static str>) -> (RemoteFolder, Option<&'static str>) {
+        let (name, kind) = classify_folder(remote);
+        (
+            RemoteFolder {
+                name,
+                remote_name: remote.into(),
+                kind,
+                unread_count: 0,
+            },
+            special,
+        )
+    }
+
+    #[test]
+    fn special_use_folders_win_and_look_alikes_become_ordinary_folders() {
+        // iCloud as listed for a real account: only some folders are marked.
+        let folders = assign_folder_kinds(vec![
+            listed("INBOX", None),
+            listed("Sent Items", None),
+            listed("Trash", None),
+            listed("Deleted Items", None),
+            listed("Junk", None),
+            listed("Junk E-mail", None),
+            listed("Sent", None),
+            listed("Deleted Messages", Some("trash")),
+            listed("Sent Messages", Some("sent")),
+            listed("spam", None),
+        ]);
+        let find = |remote: &str| folders.iter().find(|f| f.remote_name == remote).unwrap();
+        assert_eq!(
+            (
+                find("Deleted Messages").name.as_str(),
+                find("Deleted Messages").kind.as_str()
+            ),
+            ("Trash", "trash")
+        );
+        assert_eq!(
+            (
+                find("Sent Messages").name.as_str(),
+                find("Sent Messages").kind.as_str()
+            ),
+            ("Sent", "sent")
+        );
+        assert_eq!(
+            (find("Trash").name.as_str(), find("Trash").kind.as_str()),
+            ("Trash folder", "custom")
+        );
+        assert_eq!(find("Deleted Items").kind, "custom");
+        assert_eq!(find("Sent").name, "Sent folder");
+        assert_eq!(
+            (find("Junk").name.as_str(), find("Junk").kind.as_str()),
+            ("Spam", "spam")
+        );
+        assert_eq!(find("spam").kind, "custom");
+        for kind in ["trash", "sent", "spam"] {
+            assert_eq!(
+                folders.iter().filter(|f| f.kind == kind).count(),
+                1,
+                "{kind}"
+            );
+        }
+        let mut names = folders
+            .iter()
+            .map(|f| f.name.to_lowercase())
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), folders.len(), "local names stay unique");
+    }
+
+    #[test]
+    fn gmail_special_use_names_are_kept() {
+        let folders = assign_folder_kinds(vec![
+            listed("[Gmail]/Bin", Some("trash")),
+            listed("[Gmail]/All Mail", Some("archive")),
+            listed("[Gmail]/Sent Mail", Some("sent")),
+            listed("Holidays", None),
+        ]);
+        assert_eq!(
+            folders
+                .iter()
+                .map(|f| (f.name.as_str(), f.kind.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Trash", "trash"),
+                ("Archive", "archive"),
+                ("Sent", "sent"),
+                ("Holidays", "custom")
+            ]
         );
     }
 

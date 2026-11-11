@@ -17,6 +17,83 @@ fn outbox_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Permanently empties one account's Trash on the server, then its cache.
+///
+/// Queued changes are replayed first. Only a pending change that would take
+/// a message *out of* Trash blocks emptying (emptying first would destroy
+/// it); stale or no-op changes inside Trash do not.
+pub fn empty_trash(
+    account: &Account,
+    database: &Database,
+    folders: &[MailFolder],
+) -> Result<(), String> {
+    let account_id = account
+        .id
+        .ok_or("This account has no local identity yet.")?;
+    let auth = credentials::load_auth_material(&account.email, "imap", &account.incoming.auth)
+        .map_err(|error| {
+            credentials::friendly_load_error("IMAP", &account.incoming.auth, &error)
+        })?;
+    let mut actions = database
+        .pending_actions(account_id)
+        .map_err(|error| format!("Couldn’t load queued changes: {error}"))?;
+    // Drop moves that go nowhere (a message moved to the folder it is in).
+    actions.retain(|action| {
+        let payload: serde_json::Value =
+            serde_json::from_str(&action.payload_json).unwrap_or_default();
+        let noop = action.action == "move"
+            && payload["source_folder"]
+                .as_str()
+                .is_some_and(|source| Some(source) == payload["folder"].as_str());
+        if noop {
+            let _ = database.delete_pending_action(action.id);
+        }
+        !noop
+    });
+    if !actions.is_empty() {
+        let applied = imap::reconcile_actions(account, &auth, &actions, folders)
+            .map_err(|error| format!("Couldn’t finish queued changes: {error}"))?;
+        for id in &applied {
+            let _ = database.delete_pending_action(*id);
+        }
+        let leaving_trash = actions
+            .iter()
+            .filter(|action| !applied.contains(&action.id))
+            .any(|action| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&action.payload_json).unwrap_or_default();
+                matches!(action.action.as_str(), "move" | "copy")
+                    && payload["source_folder"]
+                        .as_str()
+                        .is_some_and(|f| f.eq_ignore_ascii_case("Trash"))
+                    && !payload["folder"]
+                        .as_str()
+                        .is_some_and(|f| f.eq_ignore_ascii_case("Trash"))
+            });
+        if leaving_trash {
+            return Err(
+                "A message is still being moved out of Trash; try again when it has synced.".into(),
+            );
+        }
+    }
+    let trash = folders
+        .iter()
+        .find(|folder| folder.account_id == account_id && folder.kind.eq_ignore_ascii_case("trash"))
+        .or_else(|| {
+            folders.iter().find(|folder| {
+                folder.account_id == account_id && folder.name.eq_ignore_ascii_case("Trash")
+            })
+        })
+        .map(|folder| folder.remote_name.clone())
+        .unwrap_or_else(|| "Trash".into());
+    imap::empty_trash(account, &auth, &trash)
+        .map_err(|error| format!("Couldn’t empty Trash: {error}"))?;
+    database
+        .delete_messages_in_folder(account_id, "Trash")
+        .map_err(|error| format!("Couldn’t clear the local Trash cache: {error}"))?;
+    Ok(())
+}
+
 /// Sends any due Outbox messages for one account right away.
 pub fn send_due_now(account: &Account, database: &Database) -> OutboxReport {
     retry_pending_sends(account, database)

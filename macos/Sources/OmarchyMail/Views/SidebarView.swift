@@ -45,45 +45,48 @@ struct SidebarView: View {
                 }
                 .buttonStyle(.plain)
             }
-            ForEach(model.accounts) { account in
-                if let id = account.id {
-                    let expanded = Binding(
-                        get: { !model.collapsedAccounts.contains(account.email.lowercased()) },
-                        set: { if $0 == model.collapsedAccounts.contains(account.email.lowercased()) { model.toggleCollapsed(account.email) } })
-                    Section(isExpanded: expanded) {
-                        ForEach(folders(for: id), id: \.remoteName) { folder in
-                            row(folder.name, count: folder.unreadCount, icon: Self.icons[folder.name] ?? "folder")
-                                .tag(Scope.account(id, folder.name))
-                                .contextMenu {
-                                    Button("New Folder…") { ask(.create, id, nil) }
-                                    if folder.kind == "custom" {
-                                        Button("Rename “\(folder.name)”…") { ask(.rename, id, folder) }
-                                        Button("Delete “\(folder.name)”…", role: .destructive) { ask(.delete, id, folder) }
-                                    }
-                                    if folder.kind == "trash" || folder.name == "Trash" {
-                                        Divider()
-                                        Button("Empty Trash…", role: .destructive) { ask(.emptyTrash, id, folder) }
-                                    }
-                                }
-                        }
-                    } header: {
-                        // The whole name toggles the account, not just the small arrow.
+            Section("Accounts") {
+                ForEach(model.accounts) { account in
+                    if let id = account.id {
+                        let expanded = !model.collapsedAccounts.contains(account.email.lowercased())
+                        // An ordinary row (not a collapsible section header), so macOS adds
+                        // no hover chevron of its own; the whole row toggles the account.
                         Button { model.toggleCollapsed(account.email) } label: {
-                            HStack {
-                                Text(account.label)
-                                Spacer()
-                                let unread = folders(for: id).first { $0.name == "Inbox" }?.unreadCount ?? 0
-                                if !expanded.wrappedValue && unread > 0 {
-                                    Text("\(unread)").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
-                                    .font(.caption)
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                                    .frame(width: 12)
                                     .foregroundStyle(.secondary)
+                                Text(account.label).fontWeight(.medium).lineLimit(1)
+                                Spacer(minLength: 4)
+                                let unread = folders(for: id).first { $0.name == "Inbox" }?.unreadCount ?? 0
+                                if !expanded && unread > 0 {
+                                    Text("\(unread)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                                }
                             }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help(expanded.wrappedValue ? "Collapse \(account.label)" : "Expand \(account.label)")
+                        .help(expanded ? "Collapse \(account.label)" : "Expand \(account.label)")
+                        if expanded {
+                            ForEach(folders(for: id), id: \.remoteName) { folder in
+                                row(folder.name, count: folder.unreadCount, icon: Self.icons[folder.name] ?? "folder")
+                                    .padding(.leading, 14)
+                                    .tag(Scope.account(id, folder.name))
+                                    .contextMenu {
+                                        Button("New Folder…") { ask(.create, id, nil) }
+                                        if folder.kind == "custom" {
+                                            Button("Rename “\(folder.name)”…") { ask(.rename, id, folder) }
+                                            Button("Delete “\(folder.name)”…", role: .destructive) { ask(.delete, id, folder) }
+                                        }
+                                        if folder.kind == "trash" || folder.name == "Trash" {
+                                            Divider()
+                                            Button("Empty Trash…", role: .destructive) { ask(.emptyTrash, id, folder) }
+                                        }
+                                    }
+                            }
+                        }
                     }
                 }
             }
