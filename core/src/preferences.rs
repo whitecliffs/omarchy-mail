@@ -18,6 +18,13 @@ pub struct Preferences {
     pub plain_text_warning: bool,
     #[serde(default)]
     pub signatures: HashMap<String, String>,
+    /// Formatted signatures (sanitised HTML) keyed by account email; used when
+    /// composing rich text. `signatures` keeps the plain-text version.
+    #[serde(default)]
+    pub html_signatures: HashMap<String, String>,
+    /// New messages, replies and forwards start in rich text (HTML).
+    #[serde(default)]
+    pub compose_rich_text: bool,
     #[serde(default)]
     pub allowed_remote_image_senders: Vec<String>,
     #[serde(default)]
@@ -62,6 +69,8 @@ impl Default for Preferences {
             notifications_enabled: true,
             plain_text_warning: false,
             signatures: HashMap::new(),
+            html_signatures: HashMap::new(),
+            compose_rich_text: false,
             allowed_remote_image_senders: Vec::new(),
             collapsed_accounts: Vec::new(),
             sidebar_width: default_sidebar_width(),
@@ -95,6 +104,14 @@ impl Preferences {
                 };
                 format!("-- \n{name}")
             })
+    }
+
+    /// The formatted signature for an account, if one has been saved.
+    pub fn html_signature_for(&self, account: &Account) -> Option<String> {
+        self.html_signatures
+            .get(&account.email)
+            .filter(|html| !crate::mail::mime::html_to_text(html).trim().is_empty())
+            .map(|html| crate::mail::mime::sanitize_html(html))
     }
 
     pub fn remote_images_allowed_for_sender(&self, sender_email: &str) -> bool {

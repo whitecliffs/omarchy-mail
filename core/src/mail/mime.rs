@@ -175,7 +175,7 @@ pub fn sanitize_html(html: &str) -> String {
         ]))
         // Ammonia strips the contents of <style> by default. Keep style rules
         // for WebKit layout, while script contents are removed below.
-        .clean_content_tags(HashSet::from(["script"]))
+        .clean_content_tags(HashSet::from(["script", "title"]))
         .generic_attributes(HashSet::from([
             "align",
             "bgcolor",
@@ -1046,43 +1046,178 @@ fn strip_dangerous_blocks(html: &str) -> String {
 }
 
 /// Converts already-sanitised HTML into readable text for previews and search.
+/// Readable plain text from HTML, like a mail client's message preview:
+/// styles, scripts, the head and comments are dropped, whitespace is
+/// collapsed as a browser would, and blocks become line breaks.
 pub fn html_to_text(html: &str) -> String {
-    let safe = sanitize_html(html);
-    let mut output = String::with_capacity(safe.len());
-    let mut in_tag = false;
-    let mut tag = String::new();
-    for character in safe.chars() {
-        match (in_tag, character) {
-            (false, '<') => {
-                in_tag = true;
-                tag.clear();
-            }
-            (true, '>') => {
-                in_tag = false;
-                let normalized = tag.trim().to_ascii_lowercase();
-                if normalized == "br"
-                    || normalized == "/p"
-                    || normalized == "/div"
-                    || normalized == "/li"
-                {
-                    output.push('\n');
+    fn walk(node: &HtmlNode, output: &mut String) {
+        match node {
+            HtmlNode::Document(children) => children.iter().for_each(|child| walk(child, output)),
+            HtmlNode::Text(text) => {
+                // Zero-width characters (used as preview padding) are dropped.
+                let decoded = decode_text_entities(text)
+                    .chars()
+                    .filter(|c| {
+                        !matches!(
+                            c,
+                            '\u{200B}'
+                                | '\u{200C}'
+                                | '\u{200D}'
+                                | '\u{034F}'
+                                | '\u{FEFF}'
+                                | '\u{00AD}'
+                                | '\u{2060}'
+                        )
+                    })
+                    .collect::<String>();
+                for (index, word) in decoded.split_whitespace().enumerate() {
+                    let starts_with_space = index > 0 || decoded.starts_with(char::is_whitespace);
+                    if starts_with_space && !output.ends_with([' ', '\n']) && !output.is_empty() {
+                        output.push(' ');
+                    }
+                    output.push_str(word);
+                }
+                if decoded.ends_with(char::is_whitespace) && !decoded.trim().is_empty() {
+                    output.push(' ');
                 }
             }
-            (true, character) => tag.push(character),
-            (false, character) => output.push(character),
+            HtmlNode::Element { name, children, .. } => {
+                match name.as_str() {
+                    "style" | "script" | "head" | "title" | "template" | "noscript" => return,
+                    "br" => {
+                        trim_trailing_spaces(output);
+                        output.push('\n');
+                        return;
+                    }
+                    "img" => return,
+                    _ => {}
+                }
+                let block = matches!(
+                    name.as_str(),
+                    "p" | "div"
+                        | "li"
+                        | "tr"
+                        | "table"
+                        | "blockquote"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "ul"
+                        | "ol"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "pre"
+                        | "hr"
+                        | "center"
+                        | "address"
+                        | "dd"
+                        | "dt"
+                );
+                if block {
+                    line_break(output);
+                }
+                if name == "li" {
+                    output.push_str("• ");
+                }
+                for child in children {
+                    walk(child, output);
+                }
+                if matches!(name.as_str(), "td" | "th") && !output.ends_with([' ', '\n']) {
+                    output.push(' ');
+                }
+                if block {
+                    line_break(output);
+                }
+            }
         }
     }
+    fn trim_trailing_spaces(output: &mut String) {
+        while output.ends_with(' ') {
+            output.pop();
+        }
+    }
+    fn line_break(output: &mut String) {
+        trim_trailing_spaces(output);
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    let mut output = String::with_capacity(html.len() / 2);
+    walk(&html_document(html), &mut output);
+    // At most one blank line between blocks.
+    let mut text = String::with_capacity(output.len());
+    let mut blank_run = 0;
+    for line in output.split('\n') {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run > 1 {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        text.push_str(line.trim_start_matches(' '));
+        text.push('\n');
+    }
+    text.trim().to_string()
+}
+
+/// Decodes the HTML character references found in mail text.
+fn decode_text_entities(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('&') {
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest[1..].find(';').map(|i| i + 1).filter(|&i| i <= 10) else {
+            output.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "rsquo" | "lsquo" => Some('\''),
+            "ldquo" | "rdquo" => Some('"'),
+            "ndash" => Some('–'),
+            "mdash" => Some('—'),
+            "hellip" => Some('…'),
+            "pound" => Some('£'),
+            "euro" => Some('€'),
+            "copy" => Some('©'),
+            "reg" => Some('®'),
+            "trade" => Some('™'),
+            "zwnj" | "zwj" | "shy" => Some('\u{200B}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            // Zero-width characters (used as preview padding) are dropped.
+            Some('\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{034F}' | '\u{FEFF}' | '\u{00AD}') => {}
+            Some(character) => output.push(character),
+            None => output.push_str(&rest[..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    output.push_str(rest);
     output
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .split('\n')
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
 }
 
 /// Converts sanitized HTML to the small, safe subset understood by Pango.
@@ -1354,6 +1489,22 @@ mod tests {
     use super::*;
 
     const OUTLOOK: &str = "<meta><style><!--\n/* Font Definitions */\np.MsoNormal, li.MsoNormal\n\t{margin:0cm; font-family:\"Calibri\",sans-serif;}\na > b {color:#0563C1;}\n--></style>\n<div class=\"WordSection1\"><p class=\"MsoNormal\">Dear Jim, please call us.</p></div><!-- trailing comment with <b>tags</b> -->\n<p>Second paragraph</p>";
+
+    #[test]
+    fn plain_text_skips_styles_and_reads_like_a_mail_preview() {
+        let html = "<html><head><title>Ignore</title><style>table,td {mso-table-lspace:0pt;}</style></head>\
+            <body><!-- note --><div>Your&nbsp;IONOS   Server\n is <b>Ready</b></div><p>Hi &amp; welcome &#8211; &rsquo;s &#x2603;</p>\
+            <table><tr><td>Plan</td><td>£5</td></tr></table><ul><li>One</li><li>Two</li></ul>&zwnj;&#847;<br>End</body></html>";
+        let text = html_to_text(html);
+        assert_eq!(
+            text,
+            "Your IONOS Server is Ready\nHi & welcome – ’s ☃\nPlan £5\n• One\n• Two\n\nEnd"
+        );
+        assert_eq!(
+            html_to_text(OUTLOOK),
+            "Dear Jim, please call us.\nSecond paragraph"
+        );
+    }
 
     #[test]
     fn outlook_css_in_comments_does_not_hide_the_message() {

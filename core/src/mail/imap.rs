@@ -1209,7 +1209,8 @@ fn split_sender(sender: &str) -> (String, String) {
     (sender.to_string(), sender.to_string())
 }
 
-fn preview(body: &str) -> String {
+/// The short list preview for a message body.
+pub fn preview(body: &str) -> String {
     body.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

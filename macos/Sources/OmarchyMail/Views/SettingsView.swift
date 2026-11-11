@@ -68,6 +68,10 @@ struct GeneralSettings: View {
                 }
             }
             Section("Sending") {
+                Picker("Compose new messages as", selection: store.binding("compose_rich_text", default: false)) {
+                    Text("Plain Text").tag(false)
+                    Text("Rich Text (HTML)").tag(true)
+                }
                 Picker("Undo send window", selection: store.binding("undo_send_seconds", default: 10)) {
                     Text("Off").tag(0)
                     ForEach([5, 10, 20, 30], id: \.self) { Text("\($0) seconds").tag($0) }
@@ -127,39 +131,74 @@ struct AccountsSettings: View {
     }
 }
 
-/// Edits one account's signature (shared with the Linux app via preferences).
+/// Edits one account's signature. It is formatted text: the HTML version is
+/// used when composing rich text, the plain version otherwise (both shared
+/// with the Linux app via preferences).
 struct SignatureEditor: View {
     @Environment(PreferencesStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let account: Account
-    @State private var text = ""
+    @State private var editor = RichTextController()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Signature for \(account.email)").font(.headline)
-            Text("Inserted with the Signature button in new messages. Leave empty to use “-- \(account.label)”.")
+            Text("Inserted with the Signature button. Formatting and links are kept in Rich Text messages; plain-text messages get the text. Leave empty to use “-- \(account.label)”.")
                 .font(.callout).foregroundStyle(.secondary)
-            TextEditor(text: $text)
-                .font(.body)
-                .frame(minHeight: 140)
+            HStack(spacing: 10) {
+                Button { editor.toggle(.boldFontMask) } label: { Image(systemName: "bold") }.help("Bold")
+                Button { editor.toggle(.italicFontMask) } label: { Image(systemName: "italic") }.help("Italic")
+                Button { editor.toggleUnderline() } label: { Image(systemName: "underline") }.help("Underline")
+                Button { addLink() } label: { Image(systemName: "link") }.help("Link the selected text")
+            }
+            .buttonStyle(.borderless)
+            RichTextEditor(controller: editor) {}
+                .frame(minHeight: 150)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    var signatures = store.raw["signatures"] as? [String: String] ?? [:]
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    signatures[account.email] = trimmed.isEmpty ? nil : text
-                    store.raw["signatures"] = signatures
-                    Task { await store.save() }
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
+                Button("Save") { save() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 460)
-        .onAppear { text = (store.raw["signatures"] as? [String: String])?[account.email] ?? "" }
+        .frame(width: 500)
+        .onAppear {
+            if let html = (store.raw["html_signatures"] as? [String: String])?[account.email], !html.isEmpty {
+                editor.pending = .html(html)
+            } else {
+                editor.pending = .plain((store.raw["signatures"] as? [String: String])?[account.email] ?? "")
+            }
+            editor.applyPending()
+        }
+    }
+
+    private func addLink() {
+        let alert = NSAlert()
+        alert.messageText = "Link the selected text"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = "https://"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Add")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { _ = editor.link(field.stringValue) }
+    }
+
+    private func save() {
+        var plain = store.raw["signatures"] as? [String: String] ?? [:]
+        var html = store.raw["html_signatures"] as? [String: String] ?? [:]
+        let text = editor.plainText
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            plain[account.email] = nil
+            html[account.email] = nil
+        } else {
+            plain[account.email] = text
+            html[account.email] = editor.html
+        }
+        store.raw["signatures"] = plain
+        store.raw["html_signatures"] = html
+        Task { await store.save() }
+        dismiss()
     }
 }
 

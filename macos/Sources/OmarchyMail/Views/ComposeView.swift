@@ -53,6 +53,9 @@ struct ComposeView: View {
     @State private var editor = RichTextController()
     @State private var linking = false
     @State private var linkAddress = "https://"
+    /// Set while the app (not the user) switches formats, so the switch
+    /// does not overwrite content that is already being loaded.
+    @State private var settingFormat = false
     @FocusState private var focus: Field?
 
     enum Field: Hashable { case to, cc, bcc, subject, body }
@@ -143,6 +146,10 @@ struct ComposeView: View {
         }
         .frame(minWidth: 620, minHeight: 480)
         .onChange(of: rich) { _, nowRich in
+            if settingFormat {
+                settingFormat = false
+                return
+            }
             if nowRich {
                 editor.pending = .plain(messageBody)
             } else {
@@ -214,21 +221,50 @@ struct ComposeView: View {
         guard let account = model.accounts.first(where: { $0.id == accountId }) else { return }
         let prefs = await model.preferencesObject()
         let saved = (prefs["signatures"] as? [String: String])?[account.email]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let html = (prefs["html_signatures"] as? [String: String])?[account.email] ?? ""
         let signature = saved.isEmpty ? "-- \n\(account.label)" : saved
         let current = rich ? editor.plainText : messageBody
         guard !current.contains(signature) else { error = "That signature is already in the message."; return }
-        let addition = (current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n") + signature
-        if rich { editor.append(addition) } else { messageBody += addition }
+        let gap = current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n"
+        if rich, !html.isEmpty {
+            editor.append(gap)
+            editor.appendHTML(html)
+        } else if rich {
+            editor.append(gap + signature)
+        } else {
+            messageBody += gap + signature
+        }
     }
 
     private var currentBody: String { rich ? editor.plainText : messageBody }
+
+    private var isDraftOrRestore: Bool {
+        switch request {
+        case .draft, .prefill: true
+        default: false
+        }
+    }
     private var currentHTML: String? { rich ? editor.html : nil }
 
     // MARK: - Setup
 
+    /// Switches format from code with the given content.
+    private func startRich(_ content: RichTextController.Pending) {
+        editor.pending = content
+        if !rich {
+            settingFormat = true
+            rich = true
+        }
+    }
+
     private func prepare() async {
         accountId = model.accounts.first?.id
         contacts = (try? await Core.call([Contact].self, "contacts.list")) ?? []
+        let prefersRich = await model.preferencesObject()["compose_rich_text"] as? Bool ?? false
+        defer {
+            // New messages, replies and forwards follow the General setting.
+            if prefersRich, !rich, !isDraftOrRestore { startRich(.plain(messageBody)) }
+        }
         switch request {
         case .new:
             focus = .to
@@ -236,10 +272,7 @@ struct ComposeView: View {
             accountId = prefill.accountId ?? accountId
             (to, cc, bcc, subject, messageBody, attachments) =
                 (prefill.to, prefill.cc, prefill.bcc, prefill.subject, prefill.body, prefill.attachments)
-            if let html = prefill.bodyHtml {
-                editor.pending = .html(html)
-                rich = true
-            }
+            if let html = prefill.bodyHtml { startRich(.html(html)) }
             showCc = !cc.isEmpty || !bcc.isEmpty
         case .reply(let id, let all):
             guard let message = try? await Core.call(MessageDetail.self, "message.get", ["id": id]) else { return }
@@ -278,10 +311,7 @@ struct ComposeView: View {
             showCc = !cc.isEmpty || !bcc.isEmpty
             subject = message.subject
             messageBody = message.body
-            if let html = message.bodyHtml {
-                editor.pending = .html(html)
-                rich = true
-            }
+            if let html = message.bodyHtml { startRich(.html(html)) }
             attachments = message.attachments.filter { FileManager.default.fileExists(atPath: $0.cachePath) }.map(\.cachePath)
         }
     }

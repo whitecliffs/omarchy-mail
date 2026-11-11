@@ -8718,6 +8718,11 @@ fn open_settings(state: Rc<AppState>) {
         root.remove(&widget);
         general_page.append(&widget);
     }
+    general_page.append(&extras::build_compose_format_setting(
+        state.clone(),
+        session.clone(),
+        save_button.clone(),
+    ));
     general_page.append(&extras::build_undo_send_setting(
         state.clone(),
         session.clone(),
@@ -9460,7 +9465,9 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     let format_label = gtk::Label::new(Some("Format"));
     format_label.add_css_class("mail-reader-meta");
     let format_selector = gtk::DropDown::from_strings(&["Plain text", "HTML"]);
-    format_selector.set_selected(if initial_body_html.is_some() { 1 } else { 0 });
+    let start_rich = initial_body_html.is_some()
+        || (state.preferences.borrow().compose_rich_text && !matches!(initial_draft_id, Some(_)));
+    format_selector.set_selected(if start_rich { 1 } else { 0 });
     let bold = gtk::Button::with_label("B");
     bold.set_tooltip_text(Some("Bold"));
     let italic = gtk::Button::with_label("I");
@@ -9485,7 +9492,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     format_toolbar.append(&bullet);
     format_toolbar.append(&link);
     format_toolbar.append(&signature);
-    let format_controls_enabled = initial_body_html.is_some();
+    let format_controls_enabled = start_rich;
     for button in [&bold, &italic, &underline, &bullet, &link] {
         button.set_sensitive(format_controls_enabled);
     }
@@ -9729,6 +9736,8 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     let account_selector_for_signature = account_selector.clone();
     let status_for_signature = compose_status.clone();
     let schedule_for_signature = schedule_autosave.clone();
+    let format_selector_for_signature = format_selector.clone();
+    let formatting_for_signature = formatting.clone();
     signature.connect_clicked(move |_| {
         let account = state_for_signature
             .accounts
@@ -9739,12 +9748,19 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
             status_for_signature.set_text("Add an account before inserting a signature.");
             return;
         };
-        let signature = state_for_signature
-            .preferences
-            .borrow()
-            .signature_for(&account);
+        let (signature, html_signature) = {
+            let preferences = state_for_signature.preferences.borrow();
+            (
+                preferences.signature_for(&account),
+                preferences.html_signature_for(&account),
+            )
+        };
         let current = text_view_contents(&body_for_signature);
-        if current.contains(&signature) {
+        let signature_text = html_signature
+            .as_deref()
+            .map(mail::mime::html_to_text)
+            .unwrap_or_else(|| signature.clone());
+        if current.contains(signature_text.trim()) {
             status_for_signature.set_text("That signature is already in the message.");
             return;
         }
@@ -9753,7 +9769,11 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
         if !current.trim().is_empty() {
             buffer.insert(&mut end, "\n\n");
         }
-        buffer.insert(&mut end, &signature);
+        // Rich text uses the formatted signature when one exists.
+        match html_signature.filter(|_| format_selector_for_signature.selected() == 1) {
+            Some(html) => insert_composer_html(&buffer, &formatting_for_signature, &html),
+            None => buffer.insert(&mut end, &signature),
+        }
         status_for_signature.set_text("Signature inserted");
         schedule_for_signature();
     });

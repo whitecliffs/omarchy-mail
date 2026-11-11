@@ -40,6 +40,17 @@ final class RichTextController {
         textView?.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: Self.baseAttributes))
     }
 
+    func appendHTML(_ html: String) {
+        guard let storage = textView?.textStorage, let data = html.data(using: .utf8),
+              let parsed = try? NSAttributedString(
+                  data: data,
+                  options: [.documentType: NSAttributedString.DocumentType.html, .characterEncoding: String.Encoding.utf8.rawValue],
+                  documentAttributes: nil)
+        else { return }
+        storage.append(Self.normalised(parsed))
+        textView?.didChangeText()
+    }
+
     func append(_ text: String) {
         guard let storage = textView?.textStorage else { return }
         storage.append(NSAttributedString(string: text, attributes: Self.baseAttributes))

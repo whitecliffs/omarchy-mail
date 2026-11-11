@@ -1962,6 +1962,28 @@ pub(super) fn build_reminder_settings(
     page
 }
 
+pub(super) fn build_compose_format_setting(
+    state: Rc<AppState>,
+    session: Rc<SettingsSession>,
+    save: gtk::Button,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.set_margin_top(10);
+    let label = gtk::Label::new(Some("Compose new messages as"));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    row.append(&label);
+    let dropdown = gtk::DropDown::from_strings(&["Plain text", "HTML"]);
+    dropdown.set_selected(u32::from(state.preferences.borrow().compose_rich_text));
+    dropdown.set_tooltip_text(Some("Format for new messages, replies and forwards"));
+    dropdown.connect_selected_notify(move |dropdown| {
+        state.preferences.borrow_mut().compose_rich_text = dropdown.selected() == 1;
+        mark_settings_dirty(&session, &save);
+    });
+    row.append(&dropdown);
+    row
+}
+
 pub(super) fn build_undo_send_setting(
     state: Rc<AppState>,
     session: Rc<SettingsSession>,

@@ -70,7 +70,7 @@ pub struct MessageFilter {
 
 /// Highest schema version `migrate` produces. Backups record it so a newer
 /// backup is never restored into an older app.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -217,6 +217,42 @@ impl Database {
                     id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, remote_id TEXT NOT NULL);
                  UPDATE schema_version SET version = 8;",
             )?;
+        }
+        if version < 9 {
+            // Re-derive plain text and list previews from cached HTML with the
+            // style-aware converter (earlier previews could show CSS code).
+            // Local drafts keep the text their author typed.
+            let mut connection = self.connection()?;
+            let transaction = connection.transaction()?;
+            // Very old or partial tables may lack these columns; nothing to rebuild then.
+            let columns: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('messages')
+                 WHERE name IN ('body_html', 'remote_uid', 'preview')",
+                [],
+                |row| row.get(0),
+            )?;
+            let rows = if columns < 3 {
+                Vec::new()
+            } else {
+                let mut statement = transaction.prepare(
+                    "SELECT id, body_html FROM messages WHERE body_html IS NOT NULL AND remote_uid IS NOT NULL",
+                )?;
+                statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (id, html) in rows {
+                let body = crate::mail::mime::html_to_text(&html);
+                let preview = crate::mail::imap::preview(&body);
+                transaction.execute(
+                    "UPDATE messages SET body = ?1, preview = ?2 WHERE id = ?3",
+                    params![body, preview, id],
+                )?;
+            }
+            transaction.execute("UPDATE schema_version SET version = 9", [])?;
+            transaction.commit()?;
         }
         Ok(())
     }
@@ -2235,6 +2271,41 @@ mod tests {
                 .purge_calendar_sources_except(&["google:new".into()])
                 .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn upgrade_rebuilds_previews_from_html_but_keeps_drafts() {
+        let directory = tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let mut messages = Message::demo_messages();
+        messages[0].remote_uid = Some(7);
+        messages[0].body_html = Some("<style>td{color:red}</style><p>Real text</p>".into());
+        messages[0].preview = "td{color:red} Real text".into();
+        database.upsert_messages(&messages[..1]).unwrap();
+        let draft = database
+            .save_draft_with_html(
+                None,
+                "a@b.c",
+                "Draft",
+                "typed by me",
+                Some("<p>typed by me</p>"),
+            )
+            .unwrap();
+        let connection = database.connection().unwrap();
+        connection
+            .execute("UPDATE schema_version SET version = 8", [])
+            .unwrap();
+        drop(connection);
+        let reopened = Database::open(directory.path()).unwrap();
+        let fixed = reopened.message(messages[0].id).unwrap().unwrap();
+        assert_eq!(
+            (fixed.body.as_str(), fixed.preview.as_str()),
+            ("Real text", "Real text")
+        );
+        assert_eq!(
+            reopened.message(draft).unwrap().unwrap().body,
+            "typed by me"
         );
     }
 
