@@ -647,6 +647,12 @@ fn reconcile_client<T: Read + Write>(
     folders: &[MailFolder],
 ) -> Result<Vec<i64>, ImapError> {
     let mut session = authenticate(client, account, auth)?;
+    // Only ask for capabilities when there is something to move.
+    let supports_move = actions.iter().any(|action| action.action == "move")
+        && session
+            .capabilities()
+            .map(|capabilities| capabilities.has_str("MOVE"))
+            .unwrap_or(false);
     let mut applied = Vec::new();
     let mut ordered_actions = actions.to_vec();
     // Flags are applied before moves. This preserves the user's intent even
@@ -764,6 +770,17 @@ fn reconcile_client<T: Read + Write>(
                     .select(&source_remote)
                     .map_err(|error| ImapError::Protocol(error.to_string()))?;
                 if mailbox.uid_validity != action.uidvalidity {
+                    continue;
+                }
+                // Prefer a real MOVE (RFC 6851). COPY + delete + expunge makes
+                // Gmail apply its "expunged from the last visible folder"
+                // setting (archive by default), which pulls a deleted message
+                // straight back out of Bin into All Mail.
+                if action.action == "move" && supports_move {
+                    session.uid_mv(&uid_set, &target_remote).map_err(|error| {
+                        ImapError::Protocol(format!("move to destination mailbox: {error}"))
+                    })?;
+                    applied.push(action.id);
                     continue;
                 }
                 session
@@ -1272,6 +1289,10 @@ mod tests {
         )
         .unwrap();
         let mut session = authenticate(client, &account, &auth).unwrap();
+        eprintln!(
+            "MOVE supported: {}",
+            session.capabilities().unwrap().has_str("MOVE")
+        );
         for name in session.list(None, Some("*")).unwrap().iter() {
             eprintln!("{:<40} {:?}", name.name(), name.attributes());
         }
@@ -1603,6 +1624,83 @@ mod tests {
             "move",
             "Folder \\\"quoted\"",
             "\"Folder \\\\\\\"quoted\\\"\"",
+        );
+    }
+
+    #[test]
+    fn moves_with_uid_move_when_the_server_supports_it() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
+        let port = listener.local_addr().expect("server address").port();
+        let server = thread::spawn(move || -> std::io::Result<Vec<String>> {
+            let (mut stream, _) = listener.accept()?;
+            stream.write_all(b"* OK ready\r\n")?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut commands = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let mut words = line.split_whitespace();
+                let Some(tag) = words.next().map(str::to_string) else {
+                    continue;
+                };
+                let rest = line[tag.len()..].trim().to_string();
+                commands.push(rest.clone());
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("CAPABILITY") {
+                    stream.write_all(b"* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n")?;
+                } else if upper.starts_with("SELECT") {
+                    stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 42] ok\r\n")?;
+                } else if upper.starts_with("LOGOUT") {
+                    stream.write_all(b"* BYE\r\n")?;
+                    write_tagged(&mut stream, &tag, "OK done")?;
+                    break;
+                }
+                write_tagged(&mut stream, &tag, "OK done")?;
+            }
+            Ok(commands)
+        });
+        let action = PendingAction {
+            id: 5,
+            account_id: 42,
+            message_id: Some(1),
+            action: "move".into(),
+            payload_json: r#"{"folder":"Trash","source_folder":"Inbox"}"#.into(),
+            folder: Some("Inbox".into()),
+            remote_uid: Some(12),
+            uidvalidity: Some(42),
+        };
+        let folder = |name: &str, remote: &str, kind: &str| MailFolder {
+            account_id: 42,
+            name: name.into(),
+            remote_name: remote.into(),
+            kind: kind.into(),
+            unread_count: 0,
+        };
+        let folders = vec![
+            folder("Inbox", "INBOX", "inbox"),
+            folder("Trash", "[Gmail]/Bin", "trash"),
+        ];
+        let applied = reconcile_actions(
+            &account_for_test_server(port),
+            &AuthMaterial::Password("pw".into()),
+            &[action],
+            &folders,
+        )
+        .expect("move");
+        let commands = server.join().unwrap().unwrap();
+        assert_eq!(applied, vec![5]);
+        assert!(
+            commands.iter().any(|c| c == "UID MOVE 12 \"[Gmail]/Bin\""),
+            "{commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.contains("COPY") || c.contains("EXPUNGE") || c.contains("STORE")),
+            "{commands:?}"
         );
     }
 
