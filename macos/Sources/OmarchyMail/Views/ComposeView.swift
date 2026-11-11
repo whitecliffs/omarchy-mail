@@ -56,35 +56,48 @@ struct ComposeView: View {
     @FocusState private var focus: Field?
 
     enum Field: Hashable { case to, cc, bcc, subject, body }
+    static let sideMargin: CGFloat = 16
+    static let labelWidth: CGFloat = 64
 
     var body: some View {
         VStack(spacing: 0) {
-            Form {
-                Picker("From", selection: $accountId) {
-                    ForEach(model.accounts) { account in
-                        Text("\(account.label) <\(account.email)>").tag(account.id)
+            // Mail-style header: labels on the left, fields filling the row.
+            VStack(spacing: 0) {
+                HeaderRow(label: "From") {
+                    Picker("From", selection: $accountId) {
+                        ForEach(model.accounts) { account in
+                            Text("\(account.label) <\(account.email)>").tag(account.id)
+                        }
                     }
+                    .labelsHidden()
+                    .fixedSize()
+                    Spacer()
+                    Toggle("Cc/Bcc", isOn: $showCc).toggleStyle(.button).controlSize(.small)
                 }
                 AddressField(label: "To", text: $to, contacts: contacts, focus: $focus, field: .to)
                 if showCc {
                     AddressField(label: "Cc", text: $cc, contacts: contacts, focus: $focus, field: .cc)
                     AddressField(label: "Bcc", text: $bcc, contacts: contacts, focus: $focus, field: .bcc)
                 }
-                TextField("Subject", text: $subject).focused($focus, equals: .subject)
+                HeaderRow(label: "Subject") {
+                    TextField("", text: $subject)
+                        .textFieldStyle(.plain)
+                        .focused($focus, equals: .subject)
+                }
             }
-            .formStyle(.grouped)
-            .frame(maxHeight: showCc ? 250 : 170)
+            .padding(.top, 8)
 
             formatBar
             Divider()
             if rich {
                 RichTextEditor(controller: editor) { scheduleAutosave() }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, ComposeView.sideMargin - 8)
             } else {
                 TextEditor(text: $messageBody)
                     .font(.body)
                     .focused($focus, equals: .body)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, ComposeView.sideMargin - 5)
+                    .padding(.top, 8)
                     .scrollContentBackground(.hidden)
             }
 
@@ -109,7 +122,6 @@ struct ComposeView: View {
 
             HStack {
                 Button { importing = true } label: { Label("Attach", systemImage: "paperclip") }
-                Toggle("Cc/Bcc", isOn: $showCc).toggleStyle(.button)
                 Text(error).foregroundStyle(.red).lineLimit(2)
                 Spacer()
                 Button("Save Draft") { Task { await saveDraft() } }
@@ -194,7 +206,7 @@ struct ComposeView: View {
                 .help("Insert this account’s signature")
         }
         .buttonStyle(.borderless)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, ComposeView.sideMargin)
         .padding(.vertical, 6)
     }
 
@@ -335,6 +347,26 @@ struct Contact: Decodable, Sendable, Hashable {
     }
 }
 
+/// One composer header line: a left-aligned label, the field, a separator.
+struct HeaderRow<Content: View>: View {
+    let label: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("\(label):")
+                    .foregroundStyle(.secondary)
+                    .frame(width: ComposeView.labelWidth, alignment: .leading)
+                content
+            }
+            .padding(.horizontal, ComposeView.sideMargin)
+            .padding(.vertical, 7)
+            Divider().padding(.leading, ComposeView.sideMargin)
+        }
+    }
+}
+
 /// A recipients field with suggestions from people you have emailed.
 struct AddressField: View {
     let label: String
@@ -359,16 +391,20 @@ struct AddressField: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            TextField(label, text: $text)
-                .focused(focus, equals: field)
-                .onSubmit { if let first = suggestions.first { accept(first) } }
+        VStack(alignment: .leading, spacing: 0) {
+            HeaderRow(label: label) {
+                TextField("", text: $text)
+                    .textFieldStyle(.plain)
+                    .focused(focus, equals: field)
+                    .onSubmit { if let first = suggestions.first { accept(first) } }
+            }
             ForEach(suggestions, id: \.email) { contact in
                 Button { accept(contact) } label: {
                     Text(contact.formatted).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.borderless)
-                .padding(.leading, 60)
+                .padding(.leading, ComposeView.sideMargin + ComposeView.labelWidth + 8)
+                .padding(.vertical, 3)
             }
         }
     }

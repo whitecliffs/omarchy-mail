@@ -329,8 +329,14 @@ final class AppModel {
 
     func move(_ ids: Set<Int64>, to target: String) {
         let moving = ids.filter { $0 > 0 }
+        // Like the Linux app, keep reading: select the message that takes the
+        // removed one's place (or the one before it at the end of the list).
+        let firstIndex = messages.firstIndex { moving.contains($0.id) }
         messages.removeAll { moving.contains($0.id) }
         selection.subtract(moving)
+        if selection.isEmpty, let firstIndex, !messages.isEmpty {
+            selection = [messages[min(firstIndex, messages.count - 1)].id]
+        }
         Task {
             for id in moving {
                 do { try await Core.run("message.move", ["id": id, "target": target]) }
@@ -343,8 +349,12 @@ final class AppModel {
 
     func snooze(_ ids: Set<Int64>, until date: Date) {
         let until = ISO8601DateFormatter().string(from: date)
+        let firstIndex = messages.firstIndex { ids.contains($0.id) }
         messages.removeAll { ids.contains($0.id) }
         selection.subtract(ids)
+        if selection.isEmpty, let firstIndex, !messages.isEmpty {
+            selection = [messages[min(firstIndex, messages.count - 1)].id]
+        }
         Task {
             for id in ids { try? await Core.run("snooze", ["id": id, "until": until]) }
             status = "Snoozed until \(Formatting.dayTime(date))"

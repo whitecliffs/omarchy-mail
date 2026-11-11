@@ -187,6 +187,8 @@ struct RichTextEditor: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 8, height: 10)
         textView.delegate = context.coordinator
         scroll.drawsBackground = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         controller.textView = textView
         controller.applyPending()
         return scroll
