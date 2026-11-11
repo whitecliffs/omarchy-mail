@@ -1,0 +1,5 @@
+module COmarchyMail [system] {
+    header "../../../ffi/include/omarchy_mail.h"
+    link "omarchy_mail_ffi"
+    export *
+}

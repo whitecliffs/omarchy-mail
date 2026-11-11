@@ -1,0 +1,4 @@
+.build/
+.build-rust/
+dist/
+*.app
