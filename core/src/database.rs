@@ -60,6 +60,14 @@ pub struct TodoSyncOutcome {
     pub remote: Vec<RemoteTask>,
 }
 
+/// Narrows a mailbox listing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MessageFilter {
+    pub starred: bool,
+    pub unread: bool,
+    pub attachments: bool,
+}
+
 /// Highest schema version `migrate` produces. Backups record it so a newer
 /// backup is never restored into an older app.
 pub const SCHEMA_VERSION: i64 = 8;
@@ -607,17 +615,41 @@ impl Database {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Message>> {
+        self.list_messages_matching(
+            account_id,
+            folder,
+            MessageFilter {
+                starred: starred_only,
+                ..Default::default()
+            },
+            limit,
+            offset,
+        )
+    }
+
+    /// One page of a mailbox, optionally limited to unread, starred or
+    /// attachment-carrying messages.
+    pub fn list_messages_matching(
+        &self,
+        account_id: Option<i64>,
+        folder: Option<&str>,
+        filter: MessageFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Message>> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html,\n                    received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click\n             FROM messages\n             WHERE (?1 IS NULL OR account_id = ?1)\n               AND ((?2 IS NULL OR folder = ?2) OR (?2 = 'Snoozed' AND id IN (SELECT message_id FROM snoozed_messages)))\n               AND (?3 = 0 OR starred = 1)\n               AND (?2 = 'Snoozed' OR id NOT IN (SELECT message_id FROM snoozed_messages))\n             ORDER BY received_at DESC, id DESC\n             LIMIT ?4 OFFSET ?5",
+            "SELECT id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html,\n                    received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click\n             FROM messages\n             WHERE (?1 IS NULL OR account_id = ?1)\n               AND ((?2 IS NULL OR folder = ?2) OR (?2 = 'Snoozed' AND id IN (SELECT message_id FROM snoozed_messages)))\n               AND (?3 = 0 OR starred = 1)\n               AND (?6 = 0 OR unread = 1)\n               AND (?7 = 0 OR has_attachments = 1)\n               AND (?2 = 'Snoozed' OR id NOT IN (SELECT message_id FROM snoozed_messages))\n             ORDER BY received_at DESC, id DESC\n             LIMIT ?4 OFFSET ?5",
         )?;
         let rows = statement.query_map(
             params![
                 account_id,
                 folder,
-                starred_only as i64,
+                filter.starred as i64,
                 limit.min(i64::MAX as usize) as i64,
-                offset.min(i64::MAX as usize) as i64
+                offset.min(i64::MAX as usize) as i64,
+                filter.unread as i64,
+                filter.attachments as i64
             ],
             message_from_row,
         )?;
@@ -2179,6 +2211,41 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn filters_mailboxes_by_unread_and_attachments() {
+        let directory = tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let mut messages = Message::demo_messages();
+        for message in &mut messages {
+            message.folder = "Inbox".into();
+        }
+        database.upsert_messages(&messages).unwrap();
+        let count = |filter| {
+            database
+                .list_messages_matching(None, Some("Inbox"), filter, 100, 0)
+                .unwrap()
+                .len()
+        };
+        let unread = messages.iter().filter(|m| m.unread).count();
+        let with_files = messages.iter().filter(|m| m.has_attachments).count();
+        assert_eq!(
+            count(MessageFilter {
+                unread: true,
+                ..Default::default()
+            }),
+            unread
+        );
+        assert_eq!(
+            count(MessageFilter {
+                attachments: true,
+                ..Default::default()
+            }),
+            with_files
+        );
+        assert_eq!(count(MessageFilter::default()), messages.len());
+        assert!(unread < messages.len() && with_files < messages.len());
     }
 
     #[test]

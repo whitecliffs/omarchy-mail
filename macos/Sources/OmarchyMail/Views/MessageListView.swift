@@ -42,9 +42,19 @@ struct MessageListView: View {
         }
         .overlay {
             if model.messages.isEmpty && !model.isLoading {
-                ContentUnavailableView(model.searchText.isEmpty ? "No messages" : "No results",
+                ContentUnavailableView(model.searchText.isEmpty ? (model.filter == .all ? "No messages" : "No \(model.filter.rawValue.lowercased()) messages") : "No results",
                                        systemImage: model.searchText.isEmpty ? "tray" : "magnifyingglass")
             }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Picker("Show", selection: $model.filter) {
+                ForEach(ListFilter.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.bar)
         }
         .navigationTitle(model.scope.folder)
         .onDeleteCommand { model.move(model.selection, to: "Trash") }

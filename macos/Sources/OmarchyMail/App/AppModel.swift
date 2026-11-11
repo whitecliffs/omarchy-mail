@@ -20,6 +20,12 @@ enum Scope: Hashable, Sendable {
     }
 }
 
+/// Narrows the message list.
+enum ListFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All", unread = "Unread", starred = "Starred", attachments = "Attachments"
+    var id: String { rawValue }
+}
+
 /// App-wide state for the main window. All mutation happens on the main actor;
 /// work runs in the Rust core off the main thread via `Core`.
 @MainActor
@@ -37,12 +43,21 @@ final class AppModel {
     var searchText = "" {
         didSet { scheduleSearch() }
     }
-    var status = ""
+    var status = "" {
+        didSet { scheduleStatusClear() }
+    }
     var unifiedUnread: [String: Int] = [:]
     var snoozedCount = 0
     var outboxCount = 0
     var isLoading = false
     var undoSend: PendingUndo?
+    var filter: ListFilter = .all {
+        didSet { if filter != oldValue { filterChanged() } }
+    }
+    var syncing = false
+    var lastChecked: Date?
+    var collapsedAccounts: Set<String> = []
+    private var statusGeneration = 0
 
     struct PendingUndo: Equatable {
         let sendId: Int64
@@ -60,6 +75,16 @@ final class AppModel {
         return messages.first { $0.id == id }
     }
 
+    private func scheduleStatusClear() {
+        guard !status.isEmpty else { return }
+        statusGeneration += 1
+        let generation = statusGeneration
+        Task {
+            try? await Task.sleep(for: .seconds(12))
+            if generation == statusGeneration, !syncing, undoSend == nil { status = "" }
+        }
+    }
+
     // MARK: - Start up
 
     func start() async {
@@ -70,6 +95,7 @@ final class AppModel {
         }
         CoreEvents.shared.listen { [weak self] event in self?.handle(event) }
         await reloadAccounts()
+        await loadCollapsed()
         await reload()
         if !accounts.isEmpty {
             try? await Core.run("sync.start")
@@ -117,6 +143,30 @@ final class AppModel {
         }
     }
 
+    private func preferencesObject() async -> [String: Any] {
+        let text = Core.request("preferences.get")
+        guard let data = try? await Task.detached(operation: { try Core.callRaw(text) }).value,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return object
+    }
+
+    private func loadCollapsed() async {
+        let list = await preferencesObject()["collapsed_accounts"] as? [String] ?? []
+        collapsedAccounts = Set(list.map { $0.lowercased() })
+    }
+
+    /// Expands or collapses an account in the sidebar (remembered, shared with Linux).
+    func toggleCollapsed(_ email: String) {
+        let key = email.lowercased()
+        if collapsedAccounts.contains(key) { collapsedAccounts.remove(key) } else { collapsedAccounts.insert(key) }
+        let list = collapsedAccounts.sorted()
+        Task {
+            var prefs = await preferencesObject()
+            prefs["collapsed_accounts"] = list
+            try? await Core.run("preferences.set", ["preferences": prefs])
+        }
+    }
+
     func reloadAccounts() async {
         accounts = (try? await Core.call([Account].self, "accounts.list")) ?? []
         folders = (try? await Core.call([MailFolder].self, "folders.list")) ?? []
@@ -129,6 +179,7 @@ final class AppModel {
         self.scope = scope
         selection = []
         searchText = ""
+        if filter == .starred && scope == .unified("Starred") { filter = .all }
         Task { await reload() }
     }
 
@@ -168,13 +219,47 @@ final class AppModel {
             return sends.filter { scope.accountId == nil || $0.accountId == scope.accountId }.map(\.asSummary)
         case .unified("Starred"):
             return try await Core.call([MessageSummary].self, "messages.page",
-                                       ["starred": true, "offset": offset, "limit": limit])
+                                       Self.withFilter(["starred": true, "offset": offset, "limit": limit], filter))
         case .unified(let folder):
             return try await Core.call([MessageSummary].self, "messages.page",
-                                       ["folder": folder, "offset": offset, "limit": limit])
+                                       Self.withFilter(["folder": folder, "offset": offset, "limit": limit], filter))
         case .account(let id, let folder):
             return try await Core.call([MessageSummary].self, "messages.page",
-                                       ["account_id": id, "folder": folder, "offset": offset, "limit": limit])
+                                       Self.withFilter(["account_id": id, "folder": folder, "offset": offset, "limit": limit], filter))
+        }
+    }
+
+    nonisolated private static func withFilter(_ base: [String: Any], _ filter: ListFilter) -> [String: Any] {
+        var arguments = base
+        switch filter {
+        case .all: break
+        case .unread: arguments["unread"] = true
+        case .starred: arguments["starred"] = true
+        case .attachments: arguments["attachments"] = true
+        }
+        return arguments
+    }
+
+    /// Server mailbox name for the current scope's folder.
+    private var serverFolder: String {
+        ["Starred", "Outbox", "Snoozed"].contains(scope.folder) ? "Inbox" : scope.folder
+    }
+
+    private func filterChanged() {
+        Task {
+            await reload()
+            // Unread mail older than the cached window is fetched so that every
+            // message the unread badges count can be found.
+            guard filter == .unread, !["Outbox", "Snoozed"].contains(scope.folder), !accounts.isEmpty else { return }
+            syncing = true
+            status = "Fetching unread mail from the server…"
+            var arguments: [String: Any] = ["folder": serverFolder]
+            if let id = scope.accountId { arguments["account_id"] = id }
+            let result = try? await Core.call(FetchResult.self, "fetch.unread", arguments)
+            syncing = false
+            status = result.map { $0.errors.isEmpty ? "Unread mail is up to date" : $0.errors.joined(separator: "; ") }
+                ?? "Couldn’t reach the server"
+            await reload()
         }
     }
 
@@ -330,6 +415,7 @@ final class AppModel {
     private func handle(_ event: [String: Any]) {
         switch event["event"] as? String {
         case "sync":
+            lastChecked = Date()
             if let error = event["error"] as? String, !error.isEmpty {
                 status = "\(event["email"] as? String ?? "Account"): \(error)"
             }
@@ -359,22 +445,44 @@ final class AppModel {
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
+    /// Checks the current folder on every account (or the selected one) now.
     func syncNow() async {
-        status = "Refreshing…"
+        guard !syncing, !accounts.isEmpty else { return }
+        syncing = true
+        let enabled = accounts.filter(\.enabled).count
+        status = scope.accountId == nil ? "Checking \(enabled) account(s)…" : "Checking \(scope.folder)…"
         try? await Core.run("sync.start")
-        if let accountId = scope.accountId, !["Outbox", "Snoozed"].contains(scope.folder) {
-            do {
-                let result = try await Core.call(FolderSyncResult.self, "sync.folder",
-                                                 ["account_id": accountId, "folder": scope.folder])
-                status = "\(result.fetched) message(s) checked"
-            } catch {
-                status = error.localizedDescription
-            }
-        } else {
-            status = ""
+        var arguments: [String: Any] = ["folder": serverFolder]
+        if let id = scope.accountId { arguments["account_id"] = id }
+        do {
+            let result = try await Core.call(CheckResult.self, "sync.check", arguments)
+            let new = result.results.reduce(0) { $0 + $1.newMessages }
+            let errors = result.results.compactMap { report in report.error.map { "\(report.email): \($0)" } }
+            lastChecked = Date()
+            status = errors.isEmpty
+                ? "Checked \(result.accounts) account(s) · \(new == 0 ? "no new mail" : "\(new) new")"
+                : errors.joined(separator: " · ")
+        } catch {
+            status = error.localizedDescription
         }
+        syncing = false
         await reload()
     }
+}
+
+struct CheckResult: Decodable, Sendable {
+    struct Report: Decodable, Sendable {
+        let email: String
+        let newMessages: Int
+        let error: String?
+    }
+    let accounts: Int
+    let results: [Report]
+}
+
+struct FetchResult: Decodable, Sendable {
+    let fetched: Int
+    let errors: [String]
 }
 
 struct ServerSearchResult: Decodable, Sendable {

@@ -31,11 +31,32 @@ struct SidebarView: View {
             }
             ForEach(model.accounts) { account in
                 if let id = account.id {
-                    Section(account.label) {
+                    let expanded = Binding(
+                        get: { !model.collapsedAccounts.contains(account.email.lowercased()) },
+                        set: { if $0 == model.collapsedAccounts.contains(account.email.lowercased()) { model.toggleCollapsed(account.email) } })
+                    Section(isExpanded: expanded) {
                         ForEach(folders(for: id), id: \.remoteName) { folder in
                             row(folder.name, count: folder.unreadCount, icon: Self.icons[folder.name] ?? "folder")
                                 .tag(Scope.account(id, folder.name))
                         }
+                    } header: {
+                        // The whole name toggles the account, not just the small arrow.
+                        Button { model.toggleCollapsed(account.email) } label: {
+                            HStack {
+                                Text(account.label)
+                                Spacer()
+                                let unread = folders(for: id).first { $0.name == "Inbox" }?.unreadCount ?? 0
+                                if !expanded.wrappedValue && unread > 0 {
+                                    Text("\(unread)").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(expanded.wrappedValue ? "Collapse \(account.label)" : "Expand \(account.label)")
                     }
                 }
             }

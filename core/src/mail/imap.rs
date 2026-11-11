@@ -322,6 +322,30 @@ pub fn search_folder(
     limit: usize,
 ) -> Result<Vec<Message>, ImapError> {
     let criteria = text_search_criteria(query)?;
+    fetch_matching(account, auth, remote_name, local_name, &criteria, limit)
+}
+
+/// Fetches the newest `limit` unread messages in a mailbox, including ones
+/// older than the cached window.
+pub fn fetch_unread(
+    account: &Account,
+    auth: &AuthMaterial,
+    remote_name: &str,
+    local_name: &str,
+    limit: usize,
+) -> Result<Vec<Message>, ImapError> {
+    fetch_matching(account, auth, remote_name, local_name, "UNSEEN", limit)
+}
+
+fn fetch_matching(
+    account: &Account,
+    auth: &AuthMaterial,
+    remote_name: &str,
+    local_name: &str,
+    criteria: &str,
+    limit: usize,
+) -> Result<Vec<Message>, ImapError> {
+    let criteria = criteria.to_string();
     let tls = TlsConnector::builder().build()?;
     let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {

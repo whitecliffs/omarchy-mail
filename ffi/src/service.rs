@@ -348,8 +348,14 @@ pub fn call(request: Value) -> Result<Value> {
                 .and_then(Value::as_u64)
                 .unwrap_or(100)
                 .min(500) as usize;
+            let flag = |name: &str| request.get(name).and_then(Value::as_bool).unwrap_or(false);
+            let filter = omarchy_mail_core::database::MessageFilter {
+                starred,
+                unread: flag("unread"),
+                attachments: flag("attachments"),
+            };
             let messages = database
-                .list_messages_filtered_page(account_id, folder, starred, limit, offset)
+                .list_messages_matching(account_id, folder, filter, limit, offset)
                 .map_err(|e| e.to_string())?;
             Ok(Value::Array(messages.iter().map(summary).collect()))
         }
@@ -576,6 +582,84 @@ pub fn call(request: Value) -> Result<Value> {
                 Some(error) => Err(error),
                 None => Ok(json!({"fetched": report.fetched, "new_messages": report.new_messages})),
             }
+        }
+        "sync.check" => {
+            // Checks one folder on every enabled account (or one account) now,
+            // in parallel, and reports each result.
+            let database = database()?;
+            let folder = request
+                .get("folder")
+                .and_then(Value::as_str)
+                .unwrap_or("Inbox")
+                .to_string();
+            let only = request.get("account_id").and_then(Value::as_i64);
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let (sender, receiver) = async_channel::unbounded();
+            let mut started = Vec::new();
+            for account in database.load_accounts().map_err(|e| e.to_string())? {
+                if !account.enabled || only.is_some_and(|id| account.id != Some(id)) {
+                    continue;
+                }
+                let Some(remote) = mail::imap::remote_name_for(&folders, account.id, &folder)
+                else {
+                    continue;
+                };
+                started.push(account.email.clone());
+                mail::sync::spawn_folder_sync(
+                    account,
+                    database.clone(),
+                    remote,
+                    folder.clone(),
+                    sender.clone(),
+                );
+            }
+            drop(sender);
+            let mut results = Vec::new();
+            while let Ok(report) = receiver.recv_blocking() {
+                results.push(json!({"email": report.email, "fetched": report.fetched,
+                                    "new_messages": report.new_messages, "error": report.error}));
+            }
+            Ok(json!({"accounts": started.len(), "results": results}))
+        }
+        "fetch.unread" => {
+            let database = database()?;
+            let folder = request
+                .get("folder")
+                .and_then(Value::as_str)
+                .unwrap_or("Inbox");
+            let only = request.get("account_id").and_then(Value::as_i64);
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let (mut fetched, mut errors) = (0, Vec::new());
+            for account in database.load_accounts().map_err(|e| e.to_string())? {
+                if !account.enabled || only.is_some_and(|id| account.id != Some(id)) {
+                    continue;
+                }
+                let Some(remote) = mail::imap::remote_name_for(&folders, account.id, folder) else {
+                    continue;
+                };
+                let result = mail::credentials::load_auth_material(
+                    &account.email,
+                    "imap",
+                    &account.incoming.auth,
+                )
+                .map_err(|error| {
+                    mail::credentials::friendly_load_error("IMAP", &account.incoming.auth, &error)
+                })
+                .and_then(|auth| {
+                    mail::imap::fetch_unread(&account, &auth, &remote, folder, 200)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|messages| {
+                    fetched += messages.len();
+                    database
+                        .upsert_messages(&messages)
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(error) = result {
+                    errors.push(format!("{}: {error}", account.email));
+                }
+            }
+            Ok(json!({"fetched": fetched, "errors": errors}))
         }
         "search.server" => {
             let database = database()?;

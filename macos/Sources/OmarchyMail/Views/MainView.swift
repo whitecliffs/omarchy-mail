@@ -55,35 +55,52 @@ struct MainView: View {
     }
 }
 
-/// Status line with the Undo button for a message that is about to send.
+/// Always-visible status line: progress, the latest result or when mail was
+/// last checked, plus Undo for a message that is about to send.
 struct StatusBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
 
+    private var text: String {
+        if !model.status.isEmpty { return model.status }
+        if model.accounts.isEmpty { return "No accounts" }
+        if let checked = model.lastChecked {
+            return "Up to date · checked \(checked.formatted(date: .omitted, time: .shortened))"
+        }
+        return "\(model.accounts.count) account(s) · waiting for first check"
+    }
+
     var body: some View {
-        if !model.status.isEmpty || model.undoSend != nil {
-            HStack(spacing: 10) {
-                Text(model.status)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        HStack(spacing: 8) {
+            if model.syncing {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: model.status.lowercased().contains("couldn") || model.status.contains(":") && !model.status.hasPrefix("Checked")
+                      ? "exclamationmark.triangle" : "checkmark.circle")
                     .foregroundStyle(.secondary)
-                Spacer()
-                if model.undoSend != nil {
-                    Button("Undo") {
-                        Task {
-                            if let send = await model.undoLastSend() {
-                                openWindow(id: "compose", value: ComposeRequest.restore(send))
-                            }
+            }
+            Text(text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(.secondary)
+                .help(text)
+            Spacer()
+            if model.undoSend != nil {
+                Button("Undo Send") {
+                    Task {
+                        if let send = await model.undoLastSend() {
+                            openWindow(id: "compose", value: ComposeRequest.restore(send))
                         }
                     }
-                    .keyboardShortcut("z", modifiers: .command)
                 }
+                .keyboardShortcut("z", modifiers: .command)
             }
-            .font(.callout)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.bar)
         }
+        .font(.callout)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
     }
 }
 
