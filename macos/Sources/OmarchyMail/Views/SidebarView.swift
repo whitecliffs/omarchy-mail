@@ -69,12 +69,24 @@ struct SidebarView: View {
                         }
                         .buttonStyle(.plain)
                         .help(expanded ? "Collapse \(account.label)" : "Expand \(account.label)")
+                        .contextMenu {
+                            Button("Check for New Mail") { Task { await model.check(accountId: id) } }
+                                .disabled(model.syncing)
+                            Divider()
+                            Button("New Folder…") { ask(.create, id, nil) }
+                            if let trash = folders(for: id).first(where: { $0.kind == "trash" || $0.name == "Trash" }) {
+                                Button("Empty Trash…", role: .destructive) { ask(.emptyTrash, id, trash) }
+                            }
+                        }
                         if expanded {
                             ForEach(folders(for: id), id: \.remoteName) { folder in
                                 row(folder.name, count: folder.unreadCount, icon: Self.icons[folder.name] ?? "folder")
                                     .padding(.leading, 14)
                                     .tag(Scope.account(id, folder.name))
                                     .contextMenu {
+                                        Button("Check This Folder") { Task { await model.check(accountId: id, folder: folder.name) } }
+                                            .disabled(model.syncing)
+                                        Divider()
                                         Button("New Folder…") { ask(.create, id, nil) }
                                         if folder.kind == "custom" {
                                             Button("Rename “\(folder.name)”…") { ask(.rename, id, folder) }

@@ -481,6 +481,28 @@ final class AppModel {
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
+    /// Checks one account (its Inbox, or the given folder) now, from the sidebar.
+    func check(accountId: Int64, folder: String = "Inbox") async {
+        guard !syncing, let account = accounts.first(where: { $0.id == accountId }) else { return }
+        syncing = true
+        status = "Checking \(account.label)\(folder == "Inbox" ? "" : " · \(folder)")…"
+        try? await Core.run("sync.start")
+        do {
+            let result = try await Core.call(CheckResult.self, "sync.check", ["account_id": accountId, "folder": folder])
+            let new = result.results.reduce(0) { $0 + $1.newMessages }
+            if let error = result.results.compactMap(\.error).first {
+                status = "\(account.label): \(error)"
+            } else {
+                lastChecked = Date()
+                status = "\(account.label) checked · \(new == 0 ? "no new mail" : "\(new) new")"
+            }
+        } catch {
+            status = error.localizedDescription
+        }
+        syncing = false
+        await reload()
+    }
+
     /// Checks the current folder on every account (or the selected one) now.
     func syncNow() async {
         guard !syncing, !accounts.isEmpty else { return }
