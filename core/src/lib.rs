@@ -2,6 +2,7 @@
 //! cache, calendars, todos, preferences and encrypted backups. The Linux GTK
 //! app and the macOS SwiftUI app are both built on this crate.
 pub mod backup;
+pub mod calendar;
 pub mod database;
 pub mod google_calendar;
 pub mod google_tasks;

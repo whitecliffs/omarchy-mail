@@ -13,8 +13,7 @@ Clone the repository and run the development installer on Arch Linux or
 Omarchy:
 
 ```bash
-sudo pacman -S --needed webkitgtk-6.0 rust pkgconf libsecret python \
-  python-icalendar python-recurring-ical-events python-defusedxml
+sudo pacman -S --needed webkitgtk-6.0 rust pkgconf libsecret
 git clone https://github.com/whitecliffs/omarchy-mail.git
 cd omarchy-mail
 ./scripts/install-dev.sh
@@ -168,8 +167,7 @@ System requirements are GTK4, libadwaita, WebKitGTK 6, Rust, SQLite, and a
 Secret Service provider. On Arch, install the build dependencies with:
 
 ```bash
-sudo pacman -S --needed webkitgtk-6.0 rust pkgconf libsecret python \
-  python-icalendar python-recurring-ical-events python-defusedxml
+sudo pacman -S --needed webkitgtk-6.0 rust pkgconf libsecret
 ```
 
 ```bash

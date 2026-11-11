@@ -39,8 +39,11 @@ without making the GTK main loop responsible for network activity.
   cache and queues the UID-safe IMAP flag action. A malformed MIME payload is
   isolated to its message during a mailbox fetch, counted in the sync report,
   and does not discard the other messages returned by that server response.
-- `icloud.rs` and `google_calendar.rs` drive the isolated Python calendar
-  helper (`scripts/icloud_worker.py`) and apply complete snapshots per source.
+- `core/` is the platform-independent library shared by the Linux GTK app and
+  the macOS SwiftUI app; `core/src/paths.rs` picks XDG or ~/Library folders.
+- `core/src/calendar/` is the calendar engine (CalDAV, Google Calendar/Tasks,
+  ICS subscriptions, invitations, iCalendar parsing, recurrence expansion).
+  `icloud.rs` and `google_calendar.rs` apply its complete snapshots per source.
   Google access tokens come from a dedicated keyring slot and are refreshed in
   Rust; the helper only accepts `www.googleapis.com/calendar/v3/` URLs.
 - `backup.rs` writes and restores encrypted, portable backups (Argon2id +

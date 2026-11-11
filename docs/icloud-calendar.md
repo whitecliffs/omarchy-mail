@@ -25,20 +25,19 @@ A complete successful snapshot updates the cache in a database transaction.
 Mapped events from other calendar accounts and unmapped local events are preserved.
 
 Recurring events are expanded from one year ago to two years ahead; standalone
-events are retained regardless of date. Remote timezone and recurrence parsing
-uses icalendar and recurring-ical-events. Local new-event times use the computer's
+events are retained regardless of date. Remote time zones (IANA, Windows and
+VTIMEZONE names) and recurrences are expanded by the built-in engine. Local new-event times use the computer's
 timezone. Calendar reminders/alarms and invitations are not managed by this UI.
 
-The development installer creates a private application Python environment with
-scripts/icloud-requirements.txt. The Rust executable embeds the helper source.
-No server or VPN is required. Only HTTPS iCloud domains are accepted, including
-redirects and discovered resource URLs. Responses and helper runtime are bounded.
+Calendar sync runs inside the app (Rust, `core/src/calendar`): CalDAV and the
+Google APIs over HTTPS, iCalendar parsing and recurrence expansion with time zones.
+No Python or other helper is needed. Only HTTPS iCloud domains are accepted,
+including redirects and discovered resource URLs, and responses are size-limited.
 
 Verification:
 
 ```
-cargo test --locked
-~/.local/share/omarchy-mail/icloud-venv/bin/python scripts/test_icloud_worker.py
+cargo test --workspace --locked
 ```
 
 Live Apple-account authentication requires the user's app-specific password and

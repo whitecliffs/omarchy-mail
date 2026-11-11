@@ -1,10 +1,6 @@
 use crate::{database::Database, mail::credentials, models::CalendarEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CalendarAccount {
@@ -85,44 +81,10 @@ pub fn summary(service: &str, snapshot: &Snapshot) -> String {
     text
 }
 
+/// Runs a calendar request in the built-in engine (formerly a Python helper;
+/// the JSON request/response format is unchanged).
 pub fn worker(request: Value) -> Result<Value, String> {
-    let data = crate::paths::data_dir();
-    let worker_source = include_str!("../../scripts/icloud_worker.py");
-    let python = data.join("icloud-venv/bin/python");
-    let mut command = if python.is_file() {
-        let mut command = Command::new(python);
-        command.args(["-c", worker_source]);
-        command
-    } else {
-        let mut command = Command::new("python3");
-        command.args(["-c", worker_source]);
-        command
-    };
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "Calendar helper is unavailable. Install the calendar dependencies or reinstall the app.".to_string())?;
-    let payload = serde_json::to_vec(&request).map_err(|_| "Cannot prepare calendar request")?;
-    child
-        .stdin
-        .take()
-        .ok_or("Cannot open calendar helper")?
-        .write_all(&payload)
-        .map_err(|_| "Cannot send calendar request")?;
-    let result = child
-        .wait_with_output()
-        .map_err(|_| "Calendar helper stopped")?;
-    if !result.status.success() {
-        return Err("Calendar sync timed out or stopped. Local events are retained.".into());
-    }
-    let value: Value =
-        serde_json::from_slice(&result.stdout).map_err(|_| "Invalid calendar response")?;
-    if let Some(error) = value.get("error").and_then(Value::as_str) {
-        return Err(error.into());
-    }
-    Ok(value)
+    crate::calendar::handle(request)
 }
 
 pub fn discover(username: &str, password: &str) -> Result<Vec<RemoteCalendar>, String> {

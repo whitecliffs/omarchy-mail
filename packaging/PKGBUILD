@@ -5,7 +5,7 @@ pkgdesc='A calm, native email client for Omarchy'
 arch=('x86_64')
 url='https://github.com/whitecliffs/omarchy-mail'
 license=('MIT')
-depends=('gtk4' 'libadwaita' 'webkitgtk-6.0' 'libsecret' 'openssl' 'python' 'python-icalendar' 'python-recurring-ical-events' 'python-defusedxml')
+depends=('gtk4' 'libadwaita' 'webkitgtk-6.0' 'libsecret' 'openssl')
 optdepends=('omarchy-settings: Omarchy theme template generation')
 makedepends=('rust')
 # Cargo's release profile already enables thin LTO.  Disabling makepkg's
