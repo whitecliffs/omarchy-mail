@@ -192,6 +192,13 @@ pub fn call(request: Value) -> Result<Value> {
             }
             Ok(json!(messages.len()))
         }
+        "events.test" => {
+            // Sends a test event from a background thread, as sync reports are.
+            std::thread::spawn(|| emit(json!({"event": "test"})))
+                .join()
+                .map_err(|_| "event thread failed")?;
+            Ok(json!(true))
+        }
         "restore.apply_pending" => backup::apply_pending_restore(&backup::Locations::current())
             .map(|notice| json!(notice))
             .map_err(|e| e.to_string()),

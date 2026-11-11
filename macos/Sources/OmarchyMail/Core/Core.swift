@@ -70,6 +70,17 @@ enum Core {
     }
 }
 
+/// Receives events from Rust worker threads. A global function is not tied
+/// to any actor, so calling it from a background thread is safe; the event is
+/// then handed to the main actor.
+private func coreEventCallback(_ text: UnsafePointer<CChar>?, _ context: UnsafeMutableRawPointer?) {
+    guard let text else { return }
+    let data = Data(bytes: text, count: strlen(text))
+    guard let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+    nonisolated(unsafe) let delivered = event
+    Task { @MainActor in CoreEvents.shared.deliver(delivered) }
+}
+
 /// Background events from the core (sync reports, Outbox results).
 @MainActor
 final class CoreEvents {
@@ -78,18 +89,12 @@ final class CoreEvents {
 
     func listen(_ handler: @escaping ([String: Any]) -> Void) {
         if handlers.isEmpty {
-            omail_set_listener({ text, _ in
-                guard let text else { return }
-                let data = Data(bytes: text, count: strlen(text))
-                guard let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-                nonisolated(unsafe) let delivered = event
-                Task { @MainActor in CoreEvents.shared.deliver(delivered) }
-            }, nil)
+            omail_set_listener(coreEventCallback, nil)
         }
         handlers.append(handler)
     }
 
-    private func deliver(_ event: [String: Any]) {
+    fileprivate func deliver(_ event: [String: Any]) {
         for handler in handlers { handler(event) }
     }
 }
