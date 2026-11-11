@@ -44,13 +44,17 @@ class MailCheckWorker(context: Context, params: WorkerParameters) : CoroutineWor
         val new = result?.results?.filter { it.newMessages > 0 }.orEmpty()
         if (notify && new.isNotEmpty()) {
             val total = new.sumOf { it.newMessages }
-            Notifier.post(applicationContext, App.CHANNEL_MAIL, 2, "$total new message${if (total == 1) "" else "s"}",
-                new.joinToString(" · ") { "${it.email}: ${it.newMessages}" })
+            Notifier.post(applicationContext, App.CHANNEL_MAIL, UnreadBadge.NEW_MAIL_NOTIFICATION, "$total new message${if (total == 1) "" else "s"}",
+                new.joinToString(" · ") { "${it.email}: ${it.newMessages}" }, number = inboxUnread())
         }
+        runCatching { UnreadBadge.update(applicationContext, inboxUnread()) }
         runCatching { remind(prefs?.get("reminder_minutes")?.jsonPrimitive?.int, notify) }
         runCatching { Core.raw("calendar.sync") }
         return Result.success()
     }
+
+    private suspend fun inboxUnread(): Int =
+        runCatching { Core.raw("unread.count", args { put("folder", "Inbox") }).jsonPrimitive.int }.getOrDefault(0)
 
     private suspend fun remind(lead: Int?, notify: Boolean) {
         if (lead == null || !notify) return
@@ -72,7 +76,8 @@ class MailCheckWorker(context: Context, params: WorkerParameters) : CoroutineWor
 }
 
 object Notifier {
-    fun post(context: Context, channel: String, id: Int, title: String, body: String) {
+    /** [number] is the unread count launchers that badge from notifications show. */
+    fun post(context: Context, channel: String, id: Int, title: String, body: String, number: Int = 0) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -83,6 +88,7 @@ object Notifier {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(open)
             .setAutoCancel(true)
+            .apply { if (number > 0) setNumber(number).setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL) }
             .build()
         NotificationManagerCompat.from(context).notify(id, notification)
     }

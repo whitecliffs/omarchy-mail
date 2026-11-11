@@ -14,6 +14,9 @@ const USAGE: &str =
     "Usage:\n  omarchy-mail --backup FILE [--no-secrets]\n  omarchy-mail --restore FILE";
 
 pub fn handle(args: Vec<String>) -> Option<i32> {
+    if let Some(code) = crate::status::handle(&args) {
+        return Some(code);
+    }
     let command = args.first()?.as_str();
     if !matches!(command, "--backup" | "--restore") {
         return None;

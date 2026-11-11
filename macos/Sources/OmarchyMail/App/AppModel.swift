@@ -101,7 +101,7 @@ final class AppModel {
             try? await Core.run("sync.start")
         }
         if Bundle.main.bundleIdentifier != nil {
-            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
         }
         Task { await self.backgroundLoop() }
     }

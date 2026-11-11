@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod notify;
+mod status;
 mod theme;
 mod ui;
 

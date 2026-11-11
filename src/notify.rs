@@ -51,6 +51,24 @@ pub fn notify_new_mail(
     });
 }
 
+/// Marks one message read locally and queues the change for the server
+/// (the "Mark Read" action of notifications posted by `--unread --check`).
+pub fn mark_message_read(message_id: i64) -> Result<(), String> {
+    let database = Database::open_default().map_err(|e| e.to_string())?;
+    let message = database
+        .message(message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no message {message_id}"))?;
+    mark_notification_message_read(&NotificationMessage {
+        message_id,
+        account_id: message.account_id,
+        folder: message.folder,
+        sender: String::new(),
+        subject: String::new(),
+    });
+    Ok(())
+}
+
 fn mark_notification_message_read(message: &NotificationMessage) {
     let Ok(database) = Database::open_default() else {
         return;
