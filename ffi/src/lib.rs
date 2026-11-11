@@ -1,5 +1,7 @@
 //! C ABI for the macOS app. Requests and responses are JSON strings; see
 //! `include/omarchy_mail.h`. Commands live in `service.rs`.
+#[cfg(target_os = "android")]
+mod android;
 mod service;
 
 use serde_json::{Value, json};
@@ -14,6 +16,8 @@ static LISTENER: RwLock<Option<(Listener, usize)>> = RwLock::new(None);
 
 /// Sends a background event to the app, if it is listening.
 pub(crate) fn emit(event: Value) {
+    #[cfg(target_os = "android")]
+    android::emit(&event);
     let Ok(guard) = LISTENER.read() else { return };
     let Some((listener, context)) = *guard else {
         return;
@@ -66,6 +70,19 @@ pub unsafe extern "C" fn omail_free(value: *mut c_char) {
 pub extern "C" fn omail_set_listener(listener: Option<Listener>, context: *mut c_void) {
     if let Ok(mut guard) = LISTENER.write() {
         *guard = listener.map(|listener| (listener, context as usize));
+    }
+}
+
+/// Runs a JSON request and returns the JSON response text.
+pub fn call_text(request: &str) -> String {
+    let outcome = std::panic::catch_unwind(|| {
+        serde_json::from_str::<Value>(request)
+            .map_err(|error| format!("invalid request: {error}"))
+            .and_then(service::call)
+    });
+    match outcome.unwrap_or_else(|_| Err("internal error".into())) {
+        Ok(value) => json!({ "ok": value }).to_string(),
+        Err(error) => json!({ "error": error }).to_string(),
     }
 }
 

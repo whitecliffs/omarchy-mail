@@ -3,6 +3,7 @@ pub mod imap;
 pub mod mime;
 pub mod oauth;
 pub mod outbox;
+pub mod secret_store;
 pub mod smtp;
 pub mod sync;
 

@@ -1,10 +1,9 @@
 use crate::mail::oauth::{self, OAuthTokens};
+use crate::mail::secret_store;
 use crate::models::AuthMethod;
-use keyring::Entry;
 use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
-const SERVICE: &str = "org.omarchy.Mail";
 static KEYRING_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,14 +14,16 @@ pub enum AuthMaterial {
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
-    #[error("the system keyring rejected the credential: {0}")]
-    Keyring(#[from] keyring::Error),
+    #[error("no credential is stored")]
+    NotFound,
+    #[error("the credential store rejected the credential: {0}")]
+    Store(String),
     #[error("the system keyring did not retain the newly stored credential")]
     VerificationFailed,
 }
 
-fn entry(account_email: &str, protocol: &str) -> Result<Entry, CredentialError> {
-    Ok(Entry::new(SERVICE, &format!("{protocol}:{account_email}"))?)
+fn key(account_email: &str, protocol: &str) -> String {
+    format!("{protocol}:{account_email}")
 }
 
 fn keyring_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -38,9 +39,9 @@ pub fn store_password(
     password: &str,
 ) -> Result<(), CredentialError> {
     let _lock = keyring_lock();
-    let entry = entry(account_email, protocol)?;
-    entry.set_password(password)?;
-    if entry.get_password()? != password {
+    let key = key(account_email, protocol);
+    secret_store::set(&key, password)?;
+    if secret_store::get(&key)? != password {
         return Err(CredentialError::VerificationFailed);
     }
     Ok(())
@@ -60,13 +61,12 @@ pub fn store_auth_material(
 
 pub fn load_password(account_email: &str, protocol: &str) -> Result<String, CredentialError> {
     let _lock = keyring_lock();
-    Ok(entry(account_email, protocol)?.get_password()?)
+    secret_store::get(&key(account_email, protocol))
 }
 
 pub fn delete_password(account_email: &str, protocol: &str) -> Result<(), CredentialError> {
     let _lock = keyring_lock();
-    entry(account_email, protocol)?.delete_credential()?;
-    Ok(())
+    secret_store::delete(&key(account_email, protocol))
 }
 
 pub fn delete_auth_materials(account_email: &str, protocol: &str) -> Result<(), CredentialError> {
@@ -75,7 +75,7 @@ pub fn delete_auth_materials(account_email: &str, protocol: &str) -> Result<(), 
         delete_oauth2_token(account_email, protocol),
     ] {
         match result {
-            Ok(()) | Err(CredentialError::Keyring(keyring::Error::NoEntry)) => {}
+            Ok(()) | Err(CredentialError::NotFound) => {}
             Err(error) => return Err(error),
         }
     }
@@ -92,9 +92,9 @@ pub fn store_oauth2_token(
     token: &str,
 ) -> Result<(), CredentialError> {
     let _lock = keyring_lock();
-    let entry = entry(account_email, &format!("oauth2:{protocol}"))?;
-    entry.set_password(token)?;
-    if entry.get_password()? != token {
+    let key = key(account_email, &format!("oauth2:{protocol}"));
+    secret_store::set(&key, token)?;
+    if secret_store::get(&key)? != token {
         return Err(CredentialError::VerificationFailed);
     }
     Ok(())
@@ -102,7 +102,7 @@ pub fn store_oauth2_token(
 
 pub fn load_oauth2_token(account_email: &str, protocol: &str) -> Result<String, CredentialError> {
     let _lock = keyring_lock();
-    Ok(entry(account_email, &format!("oauth2:{protocol}"))?.get_password()?)
+    secret_store::get(&key(account_email, &format!("oauth2:{protocol}")))
 }
 
 pub fn store_oauth2_tokens(
@@ -133,8 +133,7 @@ pub fn load_oauth2_tokens(
 #[allow(dead_code)]
 pub fn delete_oauth2_token(account_email: &str, protocol: &str) -> Result<(), CredentialError> {
     let _lock = keyring_lock();
-    entry(account_email, &format!("oauth2:{protocol}"))?.delete_credential()?;
-    Ok(())
+    secret_store::delete(&key(account_email, &format!("oauth2:{protocol}")))
 }
 
 pub fn load_auth_material(
@@ -167,7 +166,7 @@ pub fn load_auth_material(
 }
 
 pub fn friendly_load_error(protocol: &str, method: &AuthMethod, error: &CredentialError) -> String {
-    if matches!(error, CredentialError::Keyring(keyring::Error::NoEntry)) {
+    if matches!(error, CredentialError::NotFound) {
         return match method {
             AuthMethod::Password => format!("No {protocol} password is stored for this account."),
             AuthMethod::OAuth2 => {
@@ -184,7 +183,7 @@ mod tests {
 
     #[test]
     fn explains_missing_oauth_tokens_without_exposing_secret_data() {
-        let error = CredentialError::Keyring(keyring::Error::NoEntry);
+        let error = CredentialError::NotFound;
         let message = friendly_load_error("IMAP", &AuthMethod::OAuth2, &error);
         assert_eq!(
             message,

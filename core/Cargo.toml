@@ -33,8 +33,12 @@ url = "2.5"
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(all(not(target_os = "macos"), not(target_os = "android")))'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+# Android: OpenSSL is built from source for the NDK; secrets use an encrypted file.
+[target.'cfg(target_os = "android")'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }
 
 [dev-dependencies]
 tempfile = "3"
