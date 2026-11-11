@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import org.omarchy.mail.UnreadBadge
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -92,6 +93,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var collapsed by mutableStateOf<Set<String>>(emptySet()); private set
     /** A message in its undo window: (send id, account id). */
     var pendingUndo by mutableStateOf<Pair<Long, Long>?>(null); private set
+    /** Messages (id to original folder) the last move can put back. */
+    var undoableMove by mutableStateOf<List<Pair<Long, String>>?>(null); private set
     var loaded by mutableStateOf(false); private set
 
     private var loadJob: Job? = null
@@ -199,8 +202,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         })
     }
 
+    /**
+     * Runs a folder operation (empty Trash, create/rename/delete folder) in the
+     * view model's scope so it outlives the dialog that started it, then shows
+     * its result and reloads.
+     */
+    fun runFolderAction(progress: String, action: suspend () -> String) {
+        viewModelScope.launch {
+            status = progress
+            status = runCatching { action() }.getOrElse { it.message ?: "Something went wrong" }
+            reloadAccounts()
+            reload()
+        }
+    }
+
     suspend fun refreshCounts() {
         inboxUnread = runCatching { Core.raw("unread.count", args { put("folder", "Inbox") }).jsonPrimitive.content.toInt() }.getOrDefault(0)
+        UnreadBadge.update(getApplication(), inboxUnread)
         outboxCount = runCatching { Core.get<List<PendingSend>>("outbox.list").size }.getOrDefault(0)
         snoozedCount = runCatching { Core.get<List<MessageSummary>>("messages.page", args { put("folder", "Snoozed"); put("limit", 500) }).size }.getOrDefault(0)
         folders = runCatching { Core.get<List<MailFolder>>("folders.list") }.getOrDefault(folders)
@@ -255,16 +273,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun move(ids: Collection<Long>, target: String): MessageSummary? {
         val moving = ids.filter { it > 0 }.toSet()
         val index = messages.indexOfFirst { it.id in moving }
+        val sources = messages.filter { it.id in moving && !it.folder.equals(target, ignoreCase = true) }
+            .map { it.id to it.folder }
         messages = messages.filterNot { it.id in moving }
         viewModelScope.launch {
-            moving.forEach { id ->
-                runCatching { Core.run("message.move", args { put("id", id); put("target", target) }) }.onFailure { status = it.message }
+            val moved = sources.filter { (id, _) ->
+                runCatching { Core.run("message.move", args { put("id", id); put("target", target) }) }
+                    .onFailure { status = it.message }.isSuccess
             }
-            status = if (moving.size == 1) "Moved to $target" else "Moved ${moving.size} messages to $target"
+            if (moved.isEmpty()) { reload(); return@launch }
+            undoableMove = moved
+            status = if (moved.size == 1) "Moved to $target" else "Moved ${moved.size} messages to $target"
             refreshCounts()
         }
         return if (index >= 0 && messages.isNotEmpty()) messages[minOf(index, messages.lastIndex)] else null
     }
+
+    /** Puts the last moved messages back, if their move has not reached the server yet. */
+    fun undoMove() {
+        val moves = undoableMove ?: return
+        undoableMove = null
+        viewModelScope.launch {
+            val undone = moves.count { (id, source) ->
+                runCatching {
+                    Core.raw("message.undo_move", args { put("id", id); put("source", source) }).jsonPrimitive.content == "true"
+                }.getOrDefault(false)
+            }
+            status = if (undone == moves.size) "Move undone" else "Too late to undo: the move already reached the server"
+            reload()
+            refreshCounts()
+        }
+    }
+
+    fun forgetUndoableMove() { undoableMove = null }
 
     fun snooze(ids: Collection<Long>, until: Instant) {
         messages = messages.filterNot { it.id in ids }
@@ -364,8 +405,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val new = event["new_messages"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
                 val newest = event["newest"] as? JsonObject
                 if (!initial && new > 0 && newest != null) {
-                    Notifier.post(getApplication(), App.CHANNEL_MAIL, 3, newest["sender"]?.jsonPrimitive?.content ?: "New mail",
-                        newest["subject"]?.jsonPrimitive?.content ?: "")
+                    Notifier.post(getApplication(), App.CHANNEL_MAIL, UnreadBadge.APP_MAIL_NOTIFICATION, newest["sender"]?.jsonPrimitive?.content ?: "New mail",
+                        newest["subject"]?.jsonPrimitive?.content ?: "", number = inboxUnread + new)
                 }
                 if (query.isEmpty()) reload()
             }

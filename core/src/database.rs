@@ -1617,6 +1617,50 @@ impl Database {
                 "message {message_id} was not found for account {account_id}"
             )));
         }
+        // A message moved again before its first move reached the server still
+        // has the UID of the mailbox it started in, so a second queued move
+        // would name the wrong message in the intermediate mailbox. Fold the
+        // moves into one from the original mailbox instead; moving it back
+        // where it started cancels the queued move altogether.
+        let earlier: Vec<(i64, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT id, payload_json FROM pending_actions
+                 WHERE message_id = ?1 AND action = 'move' ORDER BY id",
+            )?;
+            statement
+                .query_map([message_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let original_source = earlier.first().and_then(|(_, payload)| {
+            serde_json::from_str::<serde_json::Value>(payload)
+                .ok()?
+                .get("source_folder")?
+                .as_str()
+                .map(str::to_string)
+        });
+        if let Some(original_source) = original_source {
+            let (first_id, _) = earlier[0];
+            for (id, _) in &earlier[1..] {
+                transaction.execute("DELETE FROM pending_actions WHERE id = ?1", [id])?;
+            }
+            if original_source.eq_ignore_ascii_case(target_folder) {
+                transaction.execute("DELETE FROM pending_actions WHERE id = ?1", [first_id])?;
+            } else {
+                transaction.execute(
+                    "UPDATE pending_actions SET payload_json = ?1 WHERE id = ?2",
+                    params![
+                        serde_json::json!({
+                            "folder": target_folder,
+                            "source_folder": original_source,
+                        })
+                        .to_string(),
+                        first_id
+                    ],
+                )?;
+            }
+            transaction.commit()?;
+            return Ok(());
+        }
         transaction.execute(
             "INSERT INTO pending_actions(account_id, message_id, action, payload_json, created_at)
              VALUES (?1, ?2, 'move', ?3, ?4)",
@@ -3340,6 +3384,42 @@ mod tests {
                 .pending_actions(account_id)
                 .expect("reload actions")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_second_move_before_sync_folds_into_the_first() {
+        let directory = tempdir().expect("temp directory");
+        let database = Database::open(directory.path()).expect("database");
+        let account_id = database
+            .save_account(&Account::new("jim@example.com", "Jim"))
+            .expect("save account");
+        let mut message = Message::demo_messages().remove(0);
+        message.account_id = Some(account_id);
+        message.remote_uid = Some(42);
+        message.uidvalidity = Some(7);
+        database.upsert_messages(&[message]).expect("save message");
+        database
+            .move_message_and_queue_action(account_id, 1, "Inbox", "Trash")
+            .expect("first move");
+        database
+            .move_message_and_queue_action(account_id, 1, "Trash", "Archive")
+            .expect("second move");
+        let actions = database.pending_actions(account_id).expect("actions");
+        assert_eq!(actions.len(), 1);
+        let payload: serde_json::Value =
+            serde_json::from_str(&actions[0].payload_json).expect("payload");
+        assert_eq!(payload["source_folder"], "Inbox");
+        assert_eq!(payload["folder"], "Archive");
+
+        // Moving it back where it started leaves nothing to do on the server.
+        database
+            .move_message_and_queue_action(account_id, 1, "Archive", "Inbox")
+            .expect("move back");
+        assert!(database.pending_actions(account_id).expect("actions").is_empty());
+        assert_eq!(
+            database.list_messages(Some(account_id), "Inbox").expect("inbox").len(),
+            1
         );
     }
 

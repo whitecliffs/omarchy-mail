@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Drafts
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
@@ -62,6 +64,10 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
+import kotlin.math.abs
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -88,6 +94,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.omarchy.mail.core.Core
@@ -129,11 +136,16 @@ fun MailboxScreen(model: AppViewModel) {
     var searching by remember { mutableStateOf(false) }
     var prompt by remember { mutableStateOf<FolderPrompt?>(null) }
 
-    LaunchedEffect(model.status, model.pendingUndo) {
+    LaunchedEffect(model.status, model.pendingUndo, model.undoableMove) {
         val message = model.status ?: return@LaunchedEffect
-        val result = snackbar.showSnackbar(message, actionLabel = if (model.pendingUndo != null) "Undo" else null,
-            withDismissAction = model.pendingUndo == null)
-        if (result == SnackbarResult.ActionPerformed) model.undoSend()
+        val undoable = model.pendingUndo != null || model.undoableMove != null
+        val result = snackbar.showSnackbar(message, actionLabel = if (undoable) "Undo" else null,
+            withDismissAction = !undoable)
+        if (result == SnackbarResult.ActionPerformed) {
+            if (model.pendingUndo != null) model.undoSend() else model.undoMove()
+        } else {
+            model.forgetUndoableMove()
+        }
         model.status = null
     }
 
@@ -166,6 +178,11 @@ fun MailboxScreen(model: AppViewModel) {
                         }
                     },
                     actions = {
+                        if (!searching && model.scope.folder == "Trash" && model.messages.isNotEmpty()) {
+                            IconButton(onClick = { prompt = FolderPrompt("emptyTrash", model.scope.accountId, null) }) {
+                                Icon(Icons.Default.DeleteSweep, "Empty Trash")
+                            }
+                        }
                         IconButton(onClick = { searching = !searching; if (!searching) model.search("") }) {
                             Icon(if (searching) Icons.Default.Close else Icons.Default.Search, if (searching) "Close search" else "Search")
                         }
@@ -180,14 +197,10 @@ fun MailboxScreen(model: AppViewModel) {
             snackbarHost = { SnackbarHost(snackbar) },
         ) { padding ->
             Column(Modifier.padding(padding).fillMaxSize()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     ListFilter.entries.forEach { filter ->
                         FilterChip(selected = model.filter == filter, onClick = { model.chooseFilter(filter) }, label = { Text(filter.label) })
-                    }
-                    Spacer(Modifier.weight(1f))
-                    if (model.scope.folder == "Trash" && model.messages.isNotEmpty()) {
-                        TextButton(onClick = { prompt = FolderPrompt("emptyTrash", model.scope.accountId, null) }) { Text("Empty") }
                     }
                 }
                 PullToRefreshBox(isRefreshing = model.refreshing, onRefresh = { model.refresh() }, modifier = Modifier.fillMaxSize()) {
@@ -279,7 +292,6 @@ private fun Drawer(model: AppViewModel, close: () -> Unit, ask: (FolderPrompt) -
 
 @Composable
 private fun FolderDialog(model: AppViewModel, prompt: FolderPrompt, dismiss: () -> Unit) {
-    val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(if (prompt.kind == "rename") prompt.folder?.name.orEmpty() else "") }
     val title = when (prompt.kind) {
         "create" -> "New folder"; "rename" -> "Rename folder"; "delete" -> "Delete “${prompt.folder?.name}”?"
@@ -298,22 +310,26 @@ private fun FolderDialog(model: AppViewModel, prompt: FolderPrompt, dismiss: () 
         confirmButton = {
             TextButton(onClick = {
                 dismiss()
-                scope.launch {
-                    model.status = runCatching {
-                        if (prompt.kind == "emptyTrash") {
-                            val result = Core.raw("trash.empty", args { prompt.accountId?.let { put("account_id", it) } }).jsonObject
-                            result["errors"]?.toString()?.takeIf { it != "[]" } ?: "Trash emptied"
-                        } else {
-                            Core.run("folders.${prompt.kind}", args {
-                                put("account_id", prompt.accountId ?: 0)
-                                prompt.folder?.let { put("remote_name", it.remoteName) }
-                                if (prompt.kind != "delete") put("name", name)
-                            })
-                            when (prompt.kind) { "create" -> "Folder created"; "rename" -> "Folder renamed"; else -> "Folder deleted" }
-                        }
-                    }.getOrElse { it.message }
-                    model.reloadAccounts()
-                    model.reload()
+                // The dialog leaves the composition as soon as it is dismissed, so the
+                // work runs in the view model's scope; the dialog's own scope would be
+                // cancelled part-way through.
+                val progress = when (prompt.kind) {
+                    "emptyTrash" -> "Emptying Trash…"; "create" -> "Creating folder…"
+                    "rename" -> "Renaming folder…"; else -> "Deleting folder…"
+                }
+                model.runFolderAction(progress) {
+                    if (prompt.kind == "emptyTrash") {
+                        val result = Core.raw("trash.empty", args { prompt.accountId?.let { put("account_id", it) } }).jsonObject
+                        val errors = result["errors"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+                        if (errors.isEmpty()) "Trash emptied" else errors.joinToString("\n")
+                    } else {
+                        Core.run("folders.${prompt.kind}", args {
+                            put("account_id", prompt.accountId ?: 0)
+                            prompt.folder?.let { put("remote_name", it.remoteName) }
+                            if (prompt.kind != "delete") put("name", name)
+                        })
+                        when (prompt.kind) { "create" -> "Folder created"; "rename" -> "Folder renamed"; else -> "Folder deleted" }
+                    }
                 }
             }) { Text(if (prompt.kind in listOf("delete", "emptyTrash")) "Delete" else "OK") }
         },
@@ -353,10 +369,22 @@ private fun MessageList(model: AppViewModel) {
     }
 }
 
+private const val SWIPE_FRACTION = 0.4f
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SwipeRow(model: AppViewModel, message: MessageSummary) {
-    val swipe = rememberSwipeToDismissBoxState()
+    // A swipe only counts once the row has been dragged 40% of its width and
+    // let go there: a quick flick of a few pixels is not enough, however fast.
+    var rowWidth by remember { mutableFloatStateOf(0f) }
+    lateinit var swipe: SwipeToDismissBoxState
+    swipe = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            value == SwipeToDismissBoxValue.Settled ||
+                (rowWidth > 0f && abs(swipe.requireOffset()) >= rowWidth * SWIPE_FRACTION)
+        },
+        positionalThreshold = { distance -> distance * SWIPE_FRACTION },
+    )
     LaunchedEffect(swipe.currentValue) {
         when (swipe.currentValue) {
             SwipeToDismissBoxValue.StartToEnd -> model.move(listOf(message.id), "Archive")
@@ -366,8 +394,9 @@ private fun SwipeRow(model: AppViewModel, message: MessageSummary) {
     }
     SwipeToDismissBox(
         state = swipe,
-        enableDismissFromStartToEnd = message.id > 0,
-        enableDismissFromEndToStart = message.id > 0,
+        modifier = Modifier.onSizeChanged { rowWidth = it.width.toFloat() },
+        enableDismissFromStartToEnd = message.id > 0 && !message.folder.equals("Archive", ignoreCase = true),
+        enableDismissFromEndToStart = message.id > 0 && !message.folder.equals("Trash", ignoreCase = true),
         backgroundContent = {
             val toTrash = swipe.dismissDirection == SwipeToDismissBoxValue.EndToStart
             Box(Modifier.fillMaxSize().background(if (toTrash) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer)

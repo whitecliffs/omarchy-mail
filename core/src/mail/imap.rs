@@ -756,126 +756,180 @@ fn reconcile_client<T: Read + Write>(
         let Some(remote_uid) = action.remote_uid else {
             continue;
         };
-        let payload = serde_json::from_str::<serde_json::Value>(&action.payload_json)
-            .map_err(|error| ImapError::InvalidAction(error.to_string()))?;
-        let uid_set = remote_uid.to_string();
-
-        match action.action.as_str() {
-            "read" | "star" => {
-                let local_folder = payload
-                    .get("folder")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|folder| {
-                        let moved = action
-                            .message_id
-                            .map(|message_id| move_sources.contains_key(&message_id))
-                            .unwrap_or(false);
-                        if moved { None } else { Some(folder) }
-                    })
-                    .or_else(|| {
-                        action
-                            .message_id
-                            .and_then(|message_id| move_sources.get(&message_id))
-                            .map(String::as_str)
-                    })
-                    .or(action.folder.as_deref())
-                    .unwrap_or("Inbox");
-                let remote_folder = remote_name_for_local(folders, account.id, local_folder)
-                    .ok_or_else(|| {
-                        ImapError::InvalidAction(format!("unknown mailbox: {local_folder}"))
-                    })?;
-                let mailbox = session
-                    .select(&remote_folder)
-                    .map_err(|error| ImapError::Protocol(error.to_string()))?;
-                if mailbox.uid_validity != action.uidvalidity {
-                    continue;
-                }
-                let value = payload
-                    .get("value")
-                    .and_then(serde_json::Value::as_bool)
-                    .ok_or_else(|| {
-                        ImapError::InvalidAction(format!("missing value for {}", action.action))
-                    })?;
-                let flag = match (action.action.as_str(), value) {
-                    // The queue stores the local `unread` value (including
-                    // auto-read, bulk actions and notification actions), not
-                    // the inverse IMAP Seen flag. Preserve that queue format
-                    // so previously queued actions are also sent correctly.
-                    ("read", false) => "+FLAGS (\\Seen)",
-                    ("read", true) => "-FLAGS (\\Seen)",
-                    ("star", true) => "+FLAGS (\\Flagged)",
-                    ("star", false) => "-FLAGS (\\Flagged)",
-                    _ => unreachable!(),
-                };
-                session
-                    .uid_store(&uid_set, flag)
-                    .map_err(|error| ImapError::Protocol(error.to_string()))?;
+        match apply_queued_action(
+            &mut session,
+            account,
+            action,
+            remote_uid,
+            folders,
+            &move_sources,
+            supports_move,
+        ) {
+            Ok(QueuedOutcome::Applied) => applied.push(action.id),
+            Ok(QueuedOutcome::Keep) => {}
+            // The server (or the queue entry itself) rules this change out:
+            // retrying can never succeed, and keeping it would block every
+            // later change, so it is dropped and the rest carry on.
+            Err(QueuedFailure::Rejected(reason)) => {
+                eprintln!(
+                    "omarchy-mail: dropping queued {} for message {:?}: {reason}",
+                    action.action, action.message_id
+                );
                 applied.push(action.id);
             }
-            "move" | "copy" => {
-                let Some(source_folder) = payload
-                    .get("source_folder")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    // Older queue entries did not record the source mailbox;
-                    // keep them queued rather than guessing dangerously.
-                    continue;
-                };
-                let target_folder = payload
-                    .get("folder")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| ImapError::InvalidAction("move has no target".into()))?;
-                let source_remote = remote_name_for_local(folders, account.id, source_folder)
-                    .ok_or_else(|| {
-                        ImapError::InvalidAction(format!("unknown mailbox: {source_folder}"))
-                    })?;
-                let target_remote = remote_name_for_local(folders, account.id, target_folder)
-                    .ok_or_else(|| {
-                        ImapError::InvalidAction(format!("unknown mailbox: {target_folder}"))
-                    })?;
-                // imap 2.4's uid_copy interpolates this argument verbatim, unlike
-                // select/create. Quote it ourselves so spaces remain in one
-                // mailbox argument and quotes/backslashes cannot alter syntax.
-                let target_argument = quote_mailbox_argument(&target_remote)?;
-                let mailbox = session
-                    .select(&source_remote)
-                    .map_err(|error| ImapError::Protocol(error.to_string()))?;
-                if mailbox.uid_validity != action.uidvalidity {
-                    continue;
-                }
-                // Prefer a real MOVE (RFC 6851). COPY + delete + expunge makes
-                // Gmail apply its "expunged from the last visible folder"
-                // setting (archive by default), which pulls a deleted message
-                // straight back out of Bin into All Mail.
-                if action.action == "move" && supports_move {
-                    session.uid_mv(&uid_set, &target_remote).map_err(|error| {
-                        ImapError::Protocol(format!("move to destination mailbox: {error}"))
-                    })?;
-                    applied.push(action.id);
-                    continue;
-                }
-                session
-                    .uid_copy(&uid_set, &target_argument)
-                    .map_err(|error| {
-                        ImapError::Protocol(format!("copy to destination mailbox: {error}"))
-                    })?;
-                if action.action == "move" {
-                    session
-                        .uid_store(&uid_set, "+FLAGS (\\Deleted)")
-                        .map_err(|error| ImapError::Protocol(error.to_string()))?;
-                    session
-                        .uid_expunge(&uid_set)
-                        .map_err(|error| ImapError::Protocol(error.to_string()))?;
-                }
-                applied.push(action.id);
-            }
-            other => {
-                return Err(ImapError::InvalidAction(other.to_string()));
-            }
+            // Connection trouble: stop; everything not yet applied retries.
+            Err(QueuedFailure::Failed(error)) => return Err(error),
         }
     }
     let _ = session.logout();
     Ok(applied)
+}
+
+enum QueuedOutcome {
+    /// Done on the server; the queue entry can be removed.
+    Applied,
+    /// Not attempted (an old entry without enough detail); stays queued.
+    Keep,
+}
+
+enum QueuedFailure {
+    /// Can never succeed: the server refused it or the entry is invalid.
+    Rejected(String),
+    /// Transient (connection) failure; worth retrying later.
+    Failed(ImapError),
+}
+
+fn server_failure(context: &str) -> impl Fn(imap::error::Error) -> QueuedFailure + '_ {
+    move |error| match error {
+        imap::error::Error::No(_) | imap::error::Error::Bad(_) => {
+            QueuedFailure::Rejected(format!("{context}{error}"))
+        }
+        other => QueuedFailure::Failed(ImapError::Protocol(format!("{context}{other}"))),
+    }
+}
+
+fn apply_queued_action<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    account: &Account,
+    action: &PendingAction,
+    remote_uid: u32,
+    folders: &[MailFolder],
+    move_sources: &HashMap<i64, String>,
+    supports_move: bool,
+) -> Result<QueuedOutcome, QueuedFailure> {
+    let payload = serde_json::from_str::<serde_json::Value>(&action.payload_json)
+        .map_err(|error| QueuedFailure::Rejected(format!("invalid payload: {error}")))?;
+    let uid_set = remote_uid.to_string();
+    let remote_for = |local: &str| {
+        remote_name_for_local(folders, account.id, local)
+            .ok_or_else(|| QueuedFailure::Rejected(format!("unknown mailbox: {local}")))
+    };
+
+    match action.action.as_str() {
+        "read" | "star" => {
+            let local_folder = payload
+                .get("folder")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|folder| {
+                    let moved = action
+                        .message_id
+                        .map(|message_id| move_sources.contains_key(&message_id))
+                        .unwrap_or(false);
+                    if moved { None } else { Some(folder) }
+                })
+                .or_else(|| {
+                    action
+                        .message_id
+                        .and_then(|message_id| move_sources.get(&message_id))
+                        .map(String::as_str)
+                })
+                .or(action.folder.as_deref())
+                .unwrap_or("Inbox");
+            let remote_folder = remote_for(local_folder)?;
+            let mailbox = session
+                .select(&remote_folder)
+                .map_err(server_failure("select mailbox: "))?;
+            if mailbox.uid_validity != action.uidvalidity {
+                // The mailbox was rebuilt; this UID no longer names the message.
+                return Err(QueuedFailure::Rejected("mailbox UIDVALIDITY changed".into()));
+            }
+            let value = payload
+                .get("value")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| {
+                    QueuedFailure::Rejected(format!("missing value for {}", action.action))
+                })?;
+            let flag = match (action.action.as_str(), value) {
+                // The queue stores the local `unread` value (including
+                // auto-read, bulk actions and notification actions), not
+                // the inverse IMAP Seen flag. Preserve that queue format
+                // so previously queued actions are also sent correctly.
+                ("read", false) => "+FLAGS (\\Seen)",
+                ("read", true) => "-FLAGS (\\Seen)",
+                ("star", true) => "+FLAGS (\\Flagged)",
+                ("star", false) => "-FLAGS (\\Flagged)",
+                _ => unreachable!(),
+            };
+            session
+                .uid_store(&uid_set, flag)
+                .map_err(server_failure(""))?;
+            Ok(QueuedOutcome::Applied)
+        }
+        "move" | "copy" => {
+            let Some(source_folder) = payload
+                .get("source_folder")
+                .and_then(serde_json::Value::as_str)
+            else {
+                // Older queue entries did not record the source mailbox;
+                // keep them queued rather than guessing dangerously.
+                return Ok(QueuedOutcome::Keep);
+            };
+            let target_folder = payload
+                .get("folder")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| QueuedFailure::Rejected("move has no target".into()))?;
+            let source_remote = remote_for(source_folder)?;
+            let target_remote = remote_for(target_folder)?;
+            if action.action == "move" && source_remote == target_remote {
+                // Moving a message to the mailbox it is already in does nothing.
+                return Ok(QueuedOutcome::Applied);
+            }
+            // imap 2.4's uid_copy interpolates this argument verbatim, unlike
+            // select/create. Quote it ourselves so spaces remain in one
+            // mailbox argument and quotes/backslashes cannot alter syntax.
+            let target_argument = quote_mailbox_argument(&target_remote)
+                .map_err(|error| QueuedFailure::Rejected(error.to_string()))?;
+            let mailbox = session
+                .select(&source_remote)
+                .map_err(server_failure("select mailbox: "))?;
+            if mailbox.uid_validity != action.uidvalidity {
+                return Err(QueuedFailure::Rejected("mailbox UIDVALIDITY changed".into()));
+            }
+            // Prefer a real MOVE (RFC 6851). COPY + delete + expunge makes
+            // Gmail apply its "expunged from the last visible folder"
+            // setting (archive by default), which pulls a deleted message
+            // straight back out of Bin into All Mail.
+            if action.action == "move" && supports_move {
+                session
+                    .uid_mv(&uid_set, &target_remote)
+                    .map_err(server_failure("move to destination mailbox: "))?;
+                return Ok(QueuedOutcome::Applied);
+            }
+            session
+                .uid_copy(&uid_set, &target_argument)
+                .map_err(server_failure("copy to destination mailbox: "))?;
+            if action.action == "move" {
+                session
+                    .uid_store(&uid_set, "+FLAGS (\\Deleted)")
+                    .map_err(server_failure(""))?;
+                session
+                    .uid_expunge(&uid_set)
+                    .map_err(server_failure(""))?;
+            }
+            Ok(QueuedOutcome::Applied)
+        }
+        other => Err(QueuedFailure::Rejected(format!("unknown action {other}"))),
+    }
 }
 
 fn quote_mailbox_argument(name: &str) -> Result<String, ImapError> {
@@ -1832,6 +1886,83 @@ mod tests {
                 .any(|c| c.contains("COPY") || c.contains("EXPUNGE") || c.contains("STORE")),
             "{commands:?}"
         );
+    }
+
+    #[test]
+    fn a_change_the_server_refuses_does_not_block_the_rest() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
+        let port = listener.local_addr().expect("server address").port();
+        let server = thread::spawn(move || -> std::io::Result<Vec<String>> {
+            let (mut stream, _) = listener.accept()?;
+            stream.write_all(b"* OK ready\r\n")?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut commands = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let Some(tag) = line.split_whitespace().next().map(str::to_string) else {
+                    continue;
+                };
+                let rest = line[tag.len()..].trim().to_string();
+                commands.push(rest.clone());
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("CAPABILITY") {
+                    stream.write_all(b"* CAPABILITY IMAP4rev1 MOVE\r\n")?;
+                } else if upper.starts_with("SELECT") {
+                    stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 42] ok\r\n")?;
+                } else if upper.starts_with("UID MOVE 12") {
+                    write_tagged(&mut stream, &tag, "NO [NONEXISTENT] No such message")?;
+                    continue;
+                } else if upper.starts_with("LOGOUT") {
+                    stream.write_all(b"* BYE\r\n")?;
+                    write_tagged(&mut stream, &tag, "OK done")?;
+                    break;
+                }
+                write_tagged(&mut stream, &tag, "OK done")?;
+            }
+            Ok(commands)
+        });
+        let action = |id: i64, kind: &str, uid: u32, payload: &str| PendingAction {
+            id,
+            account_id: 42,
+            message_id: Some(id),
+            action: kind.into(),
+            payload_json: payload.into(),
+            folder: Some("Inbox".into()),
+            remote_uid: Some(uid),
+            uidvalidity: Some(42),
+        };
+        let actions = [
+            action(5, "move", 12, r#"{"folder":"Trash","source_folder":"Inbox"}"#),
+            action(6, "move", 13, r#"{"folder":"Trash","source_folder":"Trash"}"#),
+            action(7, "move", 14, r#"{"folder":"Trash","source_folder":"Inbox"}"#),
+        ];
+        let folder = |name: &str, remote: &str, kind: &str| MailFolder {
+            account_id: 42,
+            name: name.into(),
+            remote_name: remote.into(),
+            kind: kind.into(),
+            unread_count: 0,
+        };
+        let folders = vec![
+            folder("Inbox", "INBOX", "inbox"),
+            folder("Trash", "Trash", "trash"),
+        ];
+        let applied = reconcile_actions(
+            &account_for_test_server(port),
+            &AuthMaterial::Password("pw".into()),
+            &actions,
+            &folders,
+        )
+        .expect("a refused change is dropped, not fatal");
+        let commands = server.join().unwrap().unwrap();
+        // 5 was refused (dropped), 6 goes nowhere (dropped), 7 still moves.
+        assert_eq!(applied, vec![5, 6, 7]);
+        assert!(commands.iter().any(|c| c == "UID MOVE 14 Trash" || c == "UID MOVE 14 \"Trash\""), "{commands:?}");
+        assert!(!commands.iter().any(|c| c.starts_with("UID MOVE 13")), "{commands:?}");
     }
 
     #[test]

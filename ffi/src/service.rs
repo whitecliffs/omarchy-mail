@@ -456,6 +456,23 @@ pub fn call(request: Value) -> Result<Value> {
                 .map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
+        "message.undo_move" => {
+            // Puts a moved message back while its move is still queued; false
+            // once the move has reached the server.
+            let database = database()?;
+            let id = arg_i64(&request, "id")?;
+            let message = database
+                .message(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("Message not found.")?;
+            let account_id = message
+                .account_id
+                .ok_or("This message is not linked to an account.")?;
+            let undone = database
+                .undo_pending_move(account_id, id, arg_str(&request, "source")?, &message.folder)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(undone))
+        }
         "message.fetch" => {
             // Re-downloads a message whose cached attachment files were removed.
             let database = database()?;
