@@ -41,6 +41,9 @@ without making the GTK main loop responsible for network activity.
   and does not discard the other messages returned by that server response.
 - `core/` is the platform-independent library shared by the Linux GTK app and
   the macOS SwiftUI app; `core/src/paths.rs` picks XDG or ~/Library folders.
+- `ffi/` exposes the core to the macOS app as a static library with a JSON
+  command bridge (`omail_call`) and an event callback; `macos/` is the
+  SwiftUI app built on it.
 - `core/src/calendar/` is the calendar engine (CalDAV, Google Calendar/Tasks,
   ICS subscriptions, invitations, iCalendar parsing, recurrence expansion).
   `icloud.rs` and `google_calendar.rs` apply its complete snapshots per source.

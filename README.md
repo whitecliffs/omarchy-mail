@@ -130,6 +130,12 @@ needed for everyday mail—bold, italic, underline, bullets, links, and a
 signature insert action—and always sends a plain-text alternative as well.
 HTML is sanitized before it is stored in a draft or handed to SMTP.
 
+## macOS
+
+A native macOS app shares the same Rust core (mail, sync, calendars, todos,
+backups) through a small C bridge. See [macos/README.md](macos/README.md) to
+build or release it. Backups move accounts and mail between Linux and Mac.
+
 ## Productivity features
 
 - **Undo send** (default 10 seconds, Settings → General) and **Send later**:

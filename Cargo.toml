@@ -32,3 +32,9 @@ codegen-units = 1
 lto = "thin"
 opt-level = 3
 strip = true
+
+# Build-time helpers (proc macros, build scripts) are loaded by the compiler;
+# stripping them corrupts them on macOS ("mis-aligned LINKEDIT"), so only the
+# shipped binaries are stripped.
+[profile.release.build-override]
+strip = false
