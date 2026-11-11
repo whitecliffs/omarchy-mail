@@ -70,7 +70,7 @@ pub struct MessageFilter {
 
 /// Highest schema version `migrate` produces. Backups record it so a newer
 /// backup is never restored into an older app.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -98,7 +98,12 @@ impl Database {
 
     fn connection(&self) -> Result<Connection> {
         let connection = Connection::open(&self.path)?;
-        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;")?;
+        // Several sync threads write at once (one per account plus manual
+        // checks); WAL lets readers and the writer proceed together, and the
+        // timeout makes writers wait for each other instead of failing.
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )?;
         Ok(connection)
     }
 
@@ -218,12 +223,16 @@ impl Database {
                  UPDATE schema_version SET version = 8;",
             )?;
         }
-        if version < 9 {
+        if version < 10 {
             // Re-derive plain text and list previews from cached HTML with the
             // style-aware converter (earlier previews could show CSS code).
+            // Version 10 repeats this: messages saved by older builds after
+            // version 9 kept their stale previews once sync stopped
+            // re-downloading stored messages.
             // Local drafts keep the text their author typed.
             let mut connection = self.connection()?;
-            let transaction = connection.transaction()?;
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // Very old or partial tables may lack these columns; nothing to rebuild then.
             let columns: i64 = transaction.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('messages')
@@ -246,12 +255,13 @@ impl Database {
             for (id, html) in rows {
                 let body = crate::mail::mime::html_to_text(&html);
                 let preview = crate::mail::imap::preview(&body);
+                // Only changed rows are written, so the search index is left alone.
                 transaction.execute(
-                    "UPDATE messages SET body = ?1, preview = ?2 WHERE id = ?3",
+                    "UPDATE messages SET body = ?1, preview = ?2 WHERE id = ?3 AND (body != ?1 OR preview != ?2)",
                     params![body, preview, id],
                 )?;
             }
-            transaction.execute("UPDATE schema_version SET version = 9", [])?;
+            transaction.execute("UPDATE schema_version SET version = 10", [])?;
             transaction.commit()?;
         }
         Ok(())
@@ -327,7 +337,8 @@ impl Database {
 
     pub fn upsert_folders(&self, folders: &[MailFolder]) -> Result<()> {
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut renamed = Vec::new();
         for folder in folders {
             let previous: Option<String> = transaction
@@ -404,7 +415,8 @@ impl Database {
         new_remote_name: &str,
     ) -> Result<()> {
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let old_name: Option<String> = transaction
             .query_row(
                 "SELECT name FROM folders WHERE account_id = ?1 AND remote_name = ?2",
@@ -439,7 +451,8 @@ impl Database {
         local_name: &str,
     ) -> Result<()> {
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute(
             "DELETE FROM messages WHERE account_id = ?1 AND folder = ?2",
             params![account_id, local_name],
@@ -592,7 +605,8 @@ impl Database {
 
     pub fn upsert_messages(&self, messages: &[Message]) -> Result<usize> {
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut inserted = 0;
         for message in messages {
             let exists: bool = transaction.query_row(
@@ -670,7 +684,8 @@ impl Database {
             && !flags.is_empty()
         {
             let mut connection = self.connection()?;
-            let transaction = connection.transaction()?;
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for (uid, unread, starred) in flags {
                 // Only touch rows that changed, so the search index is left alone.
                 transaction.execute(
@@ -864,7 +879,7 @@ impl Database {
     /// that were never synced are kept. Returns how many events were removed.
     pub fn purge_calendar_sources_except(&self, keep: &[String]) -> Result<usize> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let stale = {
             let mut statement = tx.prepare("SELECT DISTINCT source FROM calendar_sync_links")?;
             statement
@@ -910,7 +925,7 @@ impl Database {
         snapshot: &crate::icloud::Snapshot,
     ) -> Result<()> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing = {
             let mut statement = tx.prepare(
                 "SELECT event_id, remote_key, href FROM calendar_sync_links WHERE source=?1",
@@ -1044,7 +1059,7 @@ impl Database {
     /// queued change, replayed by the next sync for that calendar.
     pub fn update_calendar_event(&self, event: &CalendarEvent) -> Result<()> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let updated = tx.execute(
             "UPDATE calendar_events SET title=?1, notes=?2, starts_at=?3, ends_at=?4, location=?5 WHERE id=?6",
             params![event.title, event.notes, event.starts_at, event.ends_at, event.location, event.id],
@@ -1084,7 +1099,7 @@ impl Database {
 
     pub fn delete_calendar_event(&self, event_id: i64) -> Result<()> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let link = tx
             .query_row(
                 "SELECT source, remote_key, href FROM calendar_sync_links WHERE event_id = ?1",
@@ -1233,7 +1248,7 @@ impl Database {
         now: &str,
     ) -> Result<Vec<(i64, Option<i64>, String, String, String)>> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let due = {
             let mut statement = tx.prepare(
                 "SELECT m.id, m.account_id, m.folder, m.subject, m.sender_name FROM snoozed_messages s
@@ -1369,7 +1384,7 @@ impl Database {
 
     pub fn delete_todo_item(&self, todo_id: i64) -> Result<()> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO todo_deletions(source, remote_id)
              SELECT source, remote_id FROM todo_sync_links WHERE todo_id = ?1",
@@ -1419,7 +1434,7 @@ impl Database {
     /// the remote values; remote deletions remove untouched local todos.
     pub fn apply_todo_sync(&self, source: &str, outcome: &TodoSyncOutcome) -> Result<()> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (todo_id, remote_id, revision) in &outcome.created {
             tx.execute(
                 "INSERT OR REPLACE INTO todo_sync_links(todo_id, source, remote_id, synced_revision) VALUES (?1,?2,?3,?4)",
@@ -1591,7 +1606,8 @@ impl Database {
             return Ok(());
         }
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
             "UPDATE messages SET folder = ?1 WHERE id = ?2 AND account_id = ?3",
             params![target_folder, message_id, account_id],
@@ -1650,7 +1666,7 @@ impl Database {
         remote_uids: &[u32],
     ) -> Result<usize> {
         let known_uids = remote_uids.iter().copied().collect::<HashSet<_>>();
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
         let stale_ids = {
             let mut statement = connection.prepare(
                 "SELECT id, remote_uid, uidvalidity FROM messages
@@ -1677,7 +1693,8 @@ impl Database {
         if stale_ids.is_empty() {
             return Ok(0);
         }
-        let transaction = connection.unchecked_transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for id in &stale_ids {
             transaction.execute("DELETE FROM messages WHERE id = ?1", [id])?;
         }
@@ -1689,7 +1706,7 @@ impl Database {
     /// result. Cached messages belonging to a mailbox removed on the server
     /// are removed with its folder metadata.
     pub fn reconcile_folders(&self, account_id: i64, remote_names: &[String]) -> Result<usize> {
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
         let stale_folders = {
             let mut statement = connection
                 .prepare("SELECT id, name, remote_name FROM folders WHERE account_id = ?1")?;
@@ -1710,7 +1727,8 @@ impl Database {
         if stale_folders.is_empty() {
             return Ok(0);
         }
-        let transaction = connection.unchecked_transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (folder_id, local_name, _) in &stale_folders {
             transaction.execute(
                 "DELETE FROM messages WHERE account_id = ?1 AND folder = ?2",
@@ -1920,7 +1938,8 @@ impl Database {
         target_folder: &str,
     ) -> Result<bool> {
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut statement = transaction.prepare(
             "SELECT id, payload_json
              FROM pending_actions
@@ -2977,6 +2996,52 @@ mod tests {
             first
                 .iter()
                 .all(|message| { second.iter().all(|other| message.id != other.id) })
+        );
+    }
+
+    #[test]
+    fn concurrent_syncs_wait_for_each_other_instead_of_failing() {
+        let directory = tempdir().expect("temp directory");
+        let database = Database::open(directory.path()).expect("database");
+        let account_id = database
+            .save_account(&Account::new("jim@example.com", "Jim"))
+            .expect("account");
+        let threads = (0..8)
+            .map(|worker| {
+                let database = database.clone();
+                std::thread::spawn(move || {
+                    for round in 0..15 {
+                        let mut message = Message::demo_messages().remove(0);
+                        message.id = 10_000 + worker * 100 + round;
+                        message.account_id = Some(account_id);
+                        message.remote_uid = Some(message.id as u32);
+                        message.uidvalidity = Some(1);
+                        // Read first, then write: the pattern that used to fail.
+                        database
+                            .known_remote_uids(Some(account_id), "Inbox")
+                            .expect("read");
+                        database
+                            .save_sync(
+                                &[message],
+                                Some(account_id),
+                                "Inbox",
+                                Some(1),
+                                &[(1, false, true)],
+                            )
+                            .expect("concurrent write");
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().expect("worker");
+        }
+        assert_eq!(
+            database
+                .known_remote_uids(Some(account_id), "Inbox")
+                .unwrap()
+                .len(),
+            120
         );
     }
 
