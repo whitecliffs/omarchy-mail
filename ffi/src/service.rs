@@ -27,6 +27,13 @@ struct Monitors {
 
 static MONITORS: OnceLock<Mutex<Monitors>> = OnceLock::new();
 
+type PendingSignIns = (u64, HashMap<u64, mail::oauth::AuthorizationRequest>);
+static OAUTH: OnceLock<Mutex<PendingSignIns>> = OnceLock::new();
+
+fn oauth_requests() -> &'static Mutex<PendingSignIns> {
+    OAUTH.get_or_init(|| Mutex::new((0, HashMap::new())))
+}
+
 fn monitors() -> &'static Mutex<Monitors> {
     MONITORS.get_or_init(|| {
         let (sync_sender, sync_receiver) = async_channel::unbounded::<mail::sync::SyncReport>();
@@ -125,12 +132,207 @@ pub fn call(request: Value) -> Result<Value> {
                 "accounts": database.load_accounts().map(|a| a.len()).unwrap_or_default(),
             }))
         }
+        "demo.seed" => {
+            // Sample data for screenshots and UI tests; refused for real data.
+            if std::env::var_os("OMARCHY_MAIL_HOME").is_none() {
+                return Err("Sample data is only available with OMARCHY_MAIL_HOME set.".into());
+            }
+            let database = database()?;
+            let mut account = Account::new("jim@example.com", "Jim Clarke");
+            account.enabled = false;
+            let account_id = database.save_account(&account).map_err(|e| e.to_string())?;
+            let mut messages = Message::demo_messages();
+            let base = Utc::now();
+            for (index, message) in messages.iter_mut().enumerate() {
+                message.account_id = Some(account_id);
+                message.folder = "Inbox".into();
+                message.body_html = None;
+                message.received_at =
+                    (base - chrono::Duration::hours(index as i64 * 7)).to_rfc3339();
+            }
+            database
+                .upsert_messages(&messages)
+                .map_err(|e| e.to_string())?;
+            let today = chrono::Local::now().date_naive();
+            for (offset, title, time) in [
+                (0, "Dentist", "09:30"),
+                (2, "Quarterly review", "14:00"),
+                (5, "Dinner with Ann", "19:00"),
+            ] {
+                let day = today + chrono::Duration::days(offset);
+                let starts = format!("{} {time}", day.format("%Y-%m-%d"));
+                let ends = format!(
+                    "{} {}",
+                    day.format("%Y-%m-%d"),
+                    if time == "19:00" { "21:00" } else { "10:30" }
+                );
+                database
+                    .create_calendar_event(&CalendarEvent {
+                        id: 0,
+                        title: title.into(),
+                        notes: String::new(),
+                        starts_at: starts,
+                        ends_at: ends,
+                        location: String::new(),
+                        message_id: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            for title in ["Renew car insurance", "Book holiday flights"] {
+                database
+                    .create_todo_item(&TodoItem {
+                        id: 0,
+                        title: title.into(),
+                        notes: String::new(),
+                        due_at: None,
+                        completed: false,
+                        message_id: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(json!(messages.len()))
+        }
         "restore.apply_pending" => backup::apply_pending_restore(&backup::Locations::current())
             .map(|notice| json!(notice))
             .map_err(|e| e.to_string()),
 
         // ------------------------------------------------------------ mail
         "accounts.list" => to_json(database()?.load_accounts().map_err(|e| e.to_string())?),
+        "accounts.discover" => {
+            let email = arg_str(&request, "email")?;
+            let (imap_host, imap_port, smtp_host, smtp_port) = mail::discover_servers(email);
+            let oauth = mail::oauth::provider_for_email(email).map(|provider| provider.label());
+            Ok(
+                json!({"imap_host": imap_host, "imap_port": imap_port, "smtp_host": smtp_host,
+                      "smtp_port": smtp_port, "oauth_provider": oauth}),
+            )
+        }
+        "accounts.save" => {
+            let database = database()?;
+            let account: Account = parse(arg(&request, "account")?, "account")?;
+            if !mail::valid_email(&account.email) {
+                return Err("Enter a valid email address.".into());
+            }
+            // Blank secrets keep whatever is already in the keychain.
+            for (protocol, method, field) in [
+                ("imap", &account.incoming.auth, "imap_secret"),
+                ("smtp", &account.outgoing.auth, "smtp_secret"),
+            ] {
+                if let Some(secret) = request
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    mail::credentials::store_auth_material(
+                        &account.email,
+                        protocol,
+                        method,
+                        secret,
+                    )
+                    .map_err(|error| {
+                        format!("Couldn’t save the {protocol} password in the keychain: {error}")
+                    })?;
+                }
+            }
+            Ok(json!(
+                database.save_account(&account).map_err(|e| e.to_string())?
+            ))
+        }
+        "accounts.delete" => {
+            let database = database()?;
+            let id = arg_i64(&request, "id")?;
+            let account = account(&database, id)?;
+            if let Ok(mut monitors) = monitors().lock()
+                && let Some(stop) = monitors.stops.remove(&id)
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+            database.delete_account(id).map_err(|e| e.to_string())?;
+            for protocol in ["imap", "smtp"] {
+                let _ = mail::credentials::delete_auth_materials(&account.email, protocol);
+            }
+            Ok(json!(true))
+        }
+        "accounts.test" => {
+            let account: Account = parse(arg(&request, "account")?, "account")?;
+            let auth = match request
+                .get("imap_secret")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(secret) => match account.incoming.auth {
+                    omarchy_mail_core::models::AuthMethod::Password => {
+                        mail::credentials::AuthMaterial::Password(secret.into())
+                    }
+                    omarchy_mail_core::models::AuthMethod::OAuth2 => {
+                        mail::credentials::AuthMaterial::OAuth2AccessToken(secret.into())
+                    }
+                },
+                None => mail::credentials::load_auth_material(
+                    &account.email,
+                    "imap",
+                    &account.incoming.auth,
+                )
+                .map_err(|error| {
+                    mail::credentials::friendly_load_error("IMAP", &account.incoming.auth, &error)
+                })?,
+            };
+            mail::imap::test_connection(&account, &auth).map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        "oauth.begin" => {
+            let email = arg_str(&request, "email")?;
+            let authorization = match request.get("scope").and_then(Value::as_str) {
+                Some("google-calendar") => mail::oauth::begin_with_scope(
+                    mail::oauth::Provider::Google,
+                    mail::oauth::GOOGLE_CALENDAR_SCOPE,
+                    email,
+                    true,
+                ),
+                _ => mail::oauth::begin(email),
+            }
+            .map_err(|e| e.to_string())?;
+            let url = authorization.authorization_url.clone();
+            let handle = oauth_requests()
+                .lock()
+                .map(|mut pending| {
+                    let handle = pending.0 + 1;
+                    pending.0 = handle;
+                    pending.1.insert(handle, authorization);
+                    handle
+                })
+                .map_err(|_| "sign-in state unavailable")?;
+            Ok(json!({"url": url, "handle": handle}))
+        }
+        "oauth.complete" => {
+            // Waits (up to five minutes) for the browser to return.
+            let handle = arg_i64(&request, "handle")? as u64;
+            let authorization = oauth_requests()
+                .lock()
+                .map_err(|_| "sign-in state unavailable")?
+                .1
+                .remove(&handle)
+                .ok_or("That sign-in has expired; start again.")?;
+            let tokens = mail::oauth::complete(authorization)
+                .map_err(|e| format!("Browser sign-in failed: {e}"))?;
+            let email = arg_str(&request, "email")?;
+            let protocols = request
+                .get("protocols")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| vec!["imap".into(), "smtp".into()]);
+            for protocol in protocols {
+                mail::credentials::store_oauth2_tokens(email, &protocol, &tokens)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(json!(true))
+        }
         "folders.list" => to_json(database()?.load_folders().map_err(|e| e.to_string())?),
         "messages.page" => {
             let database = database()?;
@@ -184,12 +386,10 @@ pub fn call(request: Value) -> Result<Value> {
                 .body_html
                 .as_deref()
                 .ok_or("This message has no HTML part.")?;
-            Ok(json!(mail::mime::prepare_html_for_webview(
-                html,
-                &message.attachments,
-                allow,
-                foreground
-            )))
+            Ok(json!({
+                "html": mail::mime::prepare_html_for_webview(html, &message.attachments, allow, foreground),
+                "has_remote_images": !mail::mime::remote_image_urls(html).is_empty(),
+            }))
         }
         "message.flag" => {
             let database = database()?;
@@ -243,6 +443,65 @@ pub fn call(request: Value) -> Result<Value> {
                 .map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
+        "message.fetch" => {
+            // Re-downloads a message whose cached attachment files were removed.
+            let database = database()?;
+            let message = database
+                .message(arg_i64(&request, "id")?)
+                .map_err(|e| e.to_string())?
+                .ok_or("Message not found.")?;
+            let account = account(
+                &database,
+                message
+                    .account_id
+                    .ok_or("This message is not linked to an account.")?,
+            )?;
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let remote = mail::imap::remote_name_for(&folders, account.id, &message.folder)
+                .ok_or("Unknown folder.")?;
+            let (sender, receiver) = async_channel::bounded(1);
+            mail::sync::spawn_message_fetch(account, database, message, remote, sender);
+            let report = receiver.recv_blocking().map_err(|_| "Download stopped.")?;
+            match (report.error, report.message) {
+                (Some(error), _) => Err(error),
+                (None, Some(message)) => to_json(&message),
+                (None, None) => Err("The message is no longer on the server.".into()),
+            }
+        }
+        "secrets.store" => {
+            mail::credentials::store_password(
+                arg_str(&request, "account")?,
+                arg_str(&request, "slot")?,
+                arg_str(&request, "value")?,
+            )
+            .map_err(|e| format!("Couldn’t save to the keychain: {e}"))?;
+            Ok(json!(true))
+        }
+        "google.discover" => {
+            let token =
+                omarchy_mail_core::google_calendar::access_token(arg_str(&request, "email")?)?;
+            let tasks = request
+                .get("tasks")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let found = if tasks {
+                omarchy_mail_core::google_tasks::discover(&token)?
+            } else {
+                omarchy_mail_core::google_calendar::discover(&token)?
+            };
+            Ok(Value::Array(
+                found
+                    .into_iter()
+                    .map(|c| json!({"id": c.url, "name": c.name}))
+                    .collect(),
+            ))
+        }
+        "reminders.claim" => Ok(json!(
+            database()?
+                .claim_reminder(arg_str(&request, "key")?)
+                .map_err(|e| e.to_string())?
+        )),
+        "calendar.engine" => omarchy_mail_core::calendar::handle(arg(&request, "request")?.clone()),
         "unread.count" => {
             let count = database()?
                 .unread_count(
@@ -409,10 +668,25 @@ pub fn call(request: Value) -> Result<Value> {
             Ok(json!({"sent": report.sent, "remaining": report.remaining, "error": report.error}))
         }
         "outbox.cancel" => {
+            // Returns the message for editing; attachments are copied to a
+            // temporary folder first because the Outbox copies are removed.
             let database = database()?;
             match mail::sync::cancel_pending_send(&database, arg_i64(&request, "id")?)? {
                 Some(send) => {
-                    let value = to_json(&send)?;
+                    let folder =
+                        std::env::temp_dir().join(format!("omarchy-mail-undo-{}", send.id));
+                    let _ = std::fs::create_dir_all(&folder);
+                    let mut value = to_json(&send)?;
+                    let copies = send
+                        .attachments
+                        .iter()
+                        .filter_map(|attachment| {
+                            let target = folder.join(&attachment.filename);
+                            std::fs::copy(&attachment.path, &target).ok()?;
+                            Some(json!({"filename": attachment.filename, "path": target}))
+                        })
+                        .collect::<Vec<_>>();
+                    value["attachments"] = json!(copies);
                     mail::outbox::remove_staged_files(&send);
                     Ok(value)
                 }

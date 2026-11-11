@@ -1,0 +1,94 @@
+import SwiftUI
+
+struct MainView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationSplitView {
+            SidebarView()
+                .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+        } content: {
+            MessageListView()
+                .navigationSplitViewColumnWidth(min: 300, ideal: 380, max: 560)
+        } detail: {
+            if let message = model.selectedMessage {
+                ReaderView(summary: message)
+                    .id(message.id)
+            } else if model.accounts.isEmpty {
+                WelcomeView()
+            } else {
+                ContentUnavailableView(
+                    model.selection.count > 1 ? "\(model.selection.count) messages selected" : "No message selected",
+                    systemImage: "envelope")
+            }
+        }
+        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search mail")
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { openWindow(id: "compose", value: ComposeRequest.new) } label: {
+                    Label("New Message", systemImage: "square.and.pencil")
+                }
+                .help("New message (⌘N)")
+                Button { Task { await model.syncNow() } } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .help("Check for new mail (⌘R)")
+            }
+        }
+        .safeAreaInset(edge: .bottom) { StatusBar() }
+        .task {
+            await model.start()
+            await Shots.run(model: model, openWindow: openWindow, openSettings: openSettings)
+        }
+    }
+}
+
+/// Status line with the Undo button for a message that is about to send.
+struct StatusBar: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        if !model.status.isEmpty || model.undoSend != nil {
+            HStack(spacing: 10) {
+                Text(model.status)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if model.undoSend != nil {
+                    Button("Undo") {
+                        Task {
+                            if let send = await model.undoLastSend() {
+                                openWindow(id: "compose", value: ComposeRequest.restore(send))
+                            }
+                        }
+                    }
+                    .keyboardShortcut("z", modifiers: .command)
+                }
+            }
+            .font(.callout)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.bar)
+        }
+    }
+}
+
+struct WelcomeView: View {
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Welcome to Omarchy Mail", systemImage: "envelope.open")
+        } description: {
+            Text("Add an email account, or restore a backup from another Omarchy Mail installation to bring your accounts, mail and settings across.")
+        } actions: {
+            Button("Open Settings") { openSettings() }
+                .buttonStyle(.borderedProminent)
+        }
+    }
+}
