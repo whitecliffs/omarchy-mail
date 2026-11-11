@@ -1,0 +1,20 @@
+[package]
+name = "omarchy-mail-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "C bridge that lets the macOS app drive the Omarchy Mail core"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+omarchy-mail-core = { path = "../core" }
+async-channel = "2.5"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

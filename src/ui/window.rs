@@ -1524,84 +1524,10 @@ fn refresh_planner_todos(state: &Rc<AppState>) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PlannerEvent {
-    event: CalendarEvent,
-    source: String,
-    subscription: bool,
-}
-
-impl std::ops::Deref for PlannerEvent {
-    type Target = CalendarEvent;
-    fn deref(&self) -> &CalendarEvent {
-        &self.event
-    }
-}
+use omarchy_mail_core::planner::PlannerEvent;
 
 fn visible_calendar_events(state: &AppState) -> Vec<PlannerEvent> {
-    combine_calendar_events(
-        &state.preferences.borrow(),
-        state.database.list_calendar_events().unwrap_or_default(),
-        &state.database.calendar_event_sources().unwrap_or_default(),
-        crate::subscriptions::cached,
-    )
-}
-
-/// Names the calendar an event came from. Unsynced local events are labelled
-/// with the calendar they will upload to.
-fn personal_source_name(prefs: &preferences::Preferences, source: Option<&String>) -> String {
-    let google = prefs.google_calendar.as_ref();
-    let icloud = prefs.icloud_calendar.as_ref();
-    let from_google = |account: &crate::google_calendar::GoogleCalendarAccount| {
-        format!("Google · {}", account.calendar_name)
-    };
-    let from_icloud =
-        |account: &crate::icloud::CalendarAccount| format!("iCloud · {}", account.calendar_name);
-    match source {
-        Some(source) if source.starts_with("google:") => google
-            .filter(|account| &account.source() == source)
-            .map(from_google)
-            .unwrap_or_else(|| "Google calendar".into()),
-        Some(source) => icloud
-            .filter(|account| &account.calendar_url == source)
-            .map(from_icloud)
-            .unwrap_or_else(|| "iCloud calendar".into()),
-        None => match prefs.upload_calendar() {
-            Some("google") => google.map(from_google),
-            Some(_) => icloud.map(from_icloud),
-            None => None,
-        }
-        .unwrap_or_else(|| "Personal calendar".into()),
-    }
-}
-
-fn combine_calendar_events(
-    prefs: &preferences::Preferences,
-    personal: Vec<CalendarEvent>,
-    sources: &HashMap<i64, String>,
-    load_feed: impl Fn(&crate::subscriptions::Subscription) -> Vec<CalendarEvent>,
-) -> Vec<PlannerEvent> {
-    let mut events = Vec::new();
-    if prefs.show_personal_calendar {
-        events.extend(personal.into_iter().map(|event| PlannerEvent {
-            source: personal_source_name(prefs, sources.get(&event.id)),
-            event,
-            subscription: false,
-        }));
-    }
-    for feed in prefs
-        .calendar_subscriptions
-        .iter()
-        .filter(|feed| feed.visible)
-    {
-        events.extend(load_feed(feed).into_iter().map(|event| PlannerEvent {
-            event,
-            source: feed.name.clone(),
-            subscription: true,
-        }));
-    }
-    events.sort_by(|a, b| a.starts_at.cmp(&b.starts_at).then(a.title.cmp(&b.title)));
-    events
+    omarchy_mail_core::planner::visible_events(&state.preferences.borrow(), &state.database)
 }
 
 fn build_calendar_page(state: Rc<AppState>, window: adw::Window) -> gtk::Box {
@@ -1610,11 +1536,7 @@ fn build_calendar_page(state: Rc<AppState>, window: adw::Window) -> gtk::Box {
 
 fn start_calendar_sync(state: Rc<AppState>) {
     let prefs = preferences::load();
-    if prefs.icloud_calendar.is_none()
-        && prefs.google_calendar.is_none()
-        && prefs.google_tasks.is_none()
-        && prefs.calendar_subscriptions.is_empty()
-    {
+    if !omarchy_mail_core::planner::has_calendars(&prefs) {
         // Nothing to sync, but a just-disconnected calendar is still cleared.
         let database = state.database.clone();
         std::thread::spawn(move || {
@@ -1630,52 +1552,8 @@ fn start_calendar_sync(state: Rc<AppState>) {
     let database = state.database.clone();
     let (sender, receiver) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        let mut messages = Vec::new();
-        // Calendars that were disconnected or swapped for another one leave
-        // nothing behind locally; their remote events are not touched.
-        let connected = prefs
-            .icloud_calendar
-            .iter()
-            .map(|account| account.calendar_url.clone())
-            .chain(prefs.google_calendar.iter().map(|account| account.source()))
-            .collect::<Vec<_>>();
-        if let Ok(removed) = database.purge_calendar_sources_except(&connected)
-            && removed > 0
-        {
-            messages.push(format!(
-                "Removed {removed} cached event(s) from disconnected calendars"
-            ));
-        }
-        let upload = prefs.upload_calendar();
-        if let Some(account) = prefs.icloud_calendar.as_ref() {
-            messages.push(
-                crate::icloud::sync(&database, account, upload == Some("icloud"))
-                    .unwrap_or_else(|error| error),
-            );
-        }
-        if let Some(account) = prefs.google_calendar.as_ref() {
-            messages.push(
-                crate::google_calendar::sync(&database, account, upload == Some("google"))
-                    .unwrap_or_else(|error| format!("Google: {error}")),
-            );
-        }
-        if let Some(account) = prefs.google_tasks.as_ref() {
-            messages.push(
-                crate::google_tasks::sync(&database, account)
-                    .unwrap_or_else(|error| format!("Google Tasks: {error}")),
-            );
-        }
-        for feed in prefs
-            .calendar_subscriptions
-            .iter()
-            .filter(|feed| feed.visible)
-        {
-            messages.push(match crate::subscriptions::refresh(feed) {
-                Ok(count) => format!("{}: {count} events", feed.name),
-                Err(error) => format!("{}: {error}", feed.name),
-            });
-        }
-        let _ = sender.send_blocking(Ok::<_, String>(messages.join(" · ")));
+        let message = omarchy_mail_core::planner::sync_all(&prefs, &database);
+        let _ = sender.send_blocking(Ok::<_, String>(message));
     });
     glib::MainContext::default().spawn_local(async move {
         let result = receiver.recv().await;
@@ -10463,50 +10341,6 @@ fn set_status(state: &AppState, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn combined_calendar_respects_independent_visibility_and_source() {
-        let event = CalendarEvent {
-            id: 1,
-            title: "Personal event".into(),
-            notes: String::new(),
-            starts_at: "2026-09-10 12:00".into(),
-            ends_at: "2026-09-10 13:00".into(),
-            location: String::new(),
-            message_id: None,
-        };
-        for personal_visible in [false, true] {
-            for feed_visible in [false, true] {
-                let mut prefs = preferences::Preferences::default();
-                prefs.show_personal_calendar = personal_visible;
-                prefs
-                    .calendar_subscriptions
-                    .push(crate::subscriptions::Subscription {
-                        name: "Spurs".into(),
-                        url: "https://example.com/feed.ics".into(),
-                        visible: feed_visible,
-                    });
-                let events =
-                    combine_calendar_events(&prefs, vec![event.clone()], &HashMap::new(), |_| {
-                        vec![CalendarEvent {
-                            title: "Fixture".into(),
-                            ..event.clone()
-                        }]
-                    });
-                assert_eq!(
-                    events.len(),
-                    usize::from(personal_visible) + usize::from(feed_visible)
-                );
-                assert_eq!(
-                    events.iter().filter(|event| event.subscription).count(),
-                    usize::from(feed_visible)
-                );
-                if feed_visible {
-                    assert!(events.iter().any(|event| event.source == "Spurs"));
-                }
-            }
-        }
-    }
 
     fn find_label(widget: &gtk::Widget, needle: &str) -> bool {
         if let Some(label) = widget.downcast_ref::<gtk::Label>()

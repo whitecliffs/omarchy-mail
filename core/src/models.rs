@@ -46,7 +46,7 @@ pub enum AuthMethod {
     OAuth2,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailFolder {
     pub account_id: i64,
     pub name: String,

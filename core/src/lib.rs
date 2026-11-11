@@ -10,6 +10,7 @@ pub mod icloud;
 pub mod mail;
 pub mod models;
 pub mod paths;
+pub mod planner;
 pub mod preferences;
 pub mod security;
 pub mod subscriptions;

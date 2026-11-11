@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/whitecliffs/omarchy-mail"
 
 [workspace]
-members = [".", "core"]
+members = [".", "core", "ffi"]
 
 [dependencies]
 omarchy-mail-core = { path = "core" }

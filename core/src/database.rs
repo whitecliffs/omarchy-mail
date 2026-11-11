@@ -625,6 +625,19 @@ impl Database {
             .map_err(DatabaseError::from)
     }
 
+    pub fn message(&self, message_id: i64) -> Result<Option<Message>> {
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html,
+                        received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click
+                 FROM messages WHERE id = ?1",
+                [message_id],
+                message_from_row,
+            )
+            .optional()?)
+    }
+
     pub fn search_messages(&self, query: &str) -> Result<Vec<Message>> {
         self.search_messages_page(query, usize::MAX, 0)
     }

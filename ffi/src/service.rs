@@ -1,0 +1,577 @@
+//! Commands available to the macOS app. Each takes the request object and
+//! returns JSON. Background sync reports are pushed with `crate::emit`.
+use crate::emit;
+use chrono::{DateTime, Utc};
+use omarchy_mail_core::{
+    backup,
+    database::Database,
+    mail,
+    models::{Account, CalendarEvent, Message, TodoItem},
+    planner, preferences,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+type Result<T> = std::result::Result<T, String>;
+
+struct Monitors {
+    stops: HashMap<i64, Arc<AtomicBool>>,
+    sync_sender: async_channel::Sender<mail::sync::SyncReport>,
+    outbox_sender: async_channel::Sender<mail::sync::OutboxReport>,
+}
+
+static MONITORS: OnceLock<Mutex<Monitors>> = OnceLock::new();
+
+fn monitors() -> &'static Mutex<Monitors> {
+    MONITORS.get_or_init(|| {
+        let (sync_sender, sync_receiver) = async_channel::unbounded::<mail::sync::SyncReport>();
+        let (outbox_sender, outbox_receiver) =
+            async_channel::unbounded::<mail::sync::OutboxReport>();
+        std::thread::spawn(move || {
+            while let Ok(report) = sync_receiver.recv_blocking() {
+                emit(json!({
+                    "event": "sync",
+                    "account_id": report.account_id,
+                    "email": report.email,
+                    "fetched": report.fetched,
+                    "new_messages": report.new_messages,
+                    "initial": report.initial,
+                    "error": report.error,
+                    "newest": report.newest_message.map(|m| json!({
+                        "message_id": m.message_id, "sender": m.sender, "subject": m.subject,
+                    })),
+                }));
+            }
+        });
+        std::thread::spawn(move || {
+            while let Ok(report) = outbox_receiver.recv_blocking() {
+                emit(json!({
+                    "event": "outbox", "email": report.email, "sent": report.sent,
+                    "remaining": report.remaining, "error": report.error,
+                }));
+            }
+        });
+        Mutex::new(Monitors {
+            stops: HashMap::new(),
+            sync_sender,
+            outbox_sender,
+        })
+    })
+}
+
+fn database() -> Result<Database> {
+    Database::open_default().map_err(|error| format!("Couldn’t open the mail database: {error}"))
+}
+
+fn arg<'a>(request: &'a Value, name: &str) -> Result<&'a Value> {
+    request
+        .get(name)
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| format!("missing {name}"))
+}
+
+fn arg_i64(request: &Value, name: &str) -> Result<i64> {
+    arg(request, name)?
+        .as_i64()
+        .ok_or_else(|| format!("{name} must be a number"))
+}
+
+fn arg_str<'a>(request: &'a Value, name: &str) -> Result<&'a str> {
+    arg(request, name)?
+        .as_str()
+        .ok_or_else(|| format!("{name} must be text"))
+}
+
+fn parse<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> Result<T> {
+    serde_json::from_value(value.clone()).map_err(|error| format!("invalid {name}: {error}"))
+}
+
+fn to_json(value: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+/// A message without its (possibly large) bodies, for lists.
+fn summary(message: &Message) -> Value {
+    let mut value = serde_json::to_value(message).unwrap_or_default();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("body");
+        object.remove("body_html");
+    }
+    value
+}
+
+fn account(database: &Database, id: i64) -> Result<Account> {
+    database
+        .load_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|account| account.id == Some(id))
+        .ok_or_else(|| "That account no longer exists.".to_string())
+}
+
+pub fn call(request: Value) -> Result<Value> {
+    let command = arg_str(&request, "command")?.to_string();
+    match command.as_str() {
+        "info" => {
+            let database = database()?;
+            Ok(json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "data_dir": omarchy_mail_core::paths::data_dir(),
+                "accounts": database.load_accounts().map(|a| a.len()).unwrap_or_default(),
+            }))
+        }
+        "restore.apply_pending" => backup::apply_pending_restore(&backup::Locations::current())
+            .map(|notice| json!(notice))
+            .map_err(|e| e.to_string()),
+
+        // ------------------------------------------------------------ mail
+        "accounts.list" => to_json(database()?.load_accounts().map_err(|e| e.to_string())?),
+        "folders.list" => to_json(database()?.load_folders().map_err(|e| e.to_string())?),
+        "messages.page" => {
+            let database = database()?;
+            let account_id = request.get("account_id").and_then(Value::as_i64);
+            let folder = request.get("folder").and_then(Value::as_str);
+            let starred = request
+                .get("starred")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = request
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .min(500) as usize;
+            let messages = database
+                .list_messages_filtered_page(account_id, folder, starred, limit, offset)
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Array(messages.iter().map(summary).collect()))
+        }
+        "messages.search" => {
+            let limit = request
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .min(500) as usize;
+            let messages = database()?
+                .search_messages_page(arg_str(&request, "query")?, limit, 0)
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Array(messages.iter().map(summary).collect()))
+        }
+        "message.get" => to_json(
+            database()?
+                .message(arg_i64(&request, "id")?)
+                .map_err(|e| e.to_string())?,
+        ),
+        "message.html" => {
+            let message = database()?
+                .message(arg_i64(&request, "id")?)
+                .map_err(|e| e.to_string())?
+                .ok_or("That message is no longer cached.")?;
+            let allow = request
+                .get("allow_remote")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let foreground = request
+                .get("foreground")
+                .and_then(Value::as_str)
+                .unwrap_or("#1c1c1e");
+            let html = message
+                .body_html
+                .as_deref()
+                .ok_or("This message has no HTML part.")?;
+            Ok(json!(mail::mime::prepare_html_for_webview(
+                html,
+                &message.attachments,
+                allow,
+                foreground
+            )))
+        }
+        "message.flag" => {
+            let database = database()?;
+            let id = arg_i64(&request, "id")?;
+            let message = database
+                .message(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("Message not found.")?;
+            let (kind, value) = if let Some(unread) = request.get("unread").and_then(Value::as_bool)
+            {
+                database.set_unread(id, unread).map_err(|e| e.to_string())?;
+                ("read", unread)
+            } else {
+                let starred = arg(&request, "starred")?
+                    .as_bool()
+                    .ok_or("starred must be true or false")?;
+                database
+                    .set_starred(id, starred)
+                    .map_err(|e| e.to_string())?;
+                ("star", starred)
+            };
+            if message.account_id.is_some() {
+                database
+                    .queue_action(
+                        message.account_id,
+                        Some(id),
+                        kind,
+                        &json!({"value": value, "folder": message.folder}).to_string(),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(json!(true))
+        }
+        "message.move" => {
+            let database = database()?;
+            let id = arg_i64(&request, "id")?;
+            let message = database
+                .message(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("Message not found.")?;
+            let account_id = message
+                .account_id
+                .ok_or("This message is not linked to an account.")?;
+            database
+                .move_message_and_queue_action(
+                    account_id,
+                    id,
+                    &message.folder,
+                    arg_str(&request, "target")?,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        "unread.count" => {
+            let count = database()?
+                .unread_count(
+                    request.get("account_id").and_then(Value::as_i64),
+                    arg_str(&request, "folder")?,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(json!(count))
+        }
+        "contacts.list" => {
+            let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
+            let contacts = database()?.contacts().map_err(|e| e.to_string())?;
+            Ok(Value::Array(
+                contacts
+                    .into_iter()
+                    .take(limit)
+                    .map(|c| json!({"name": c.name, "email": c.email}))
+                    .collect(),
+            ))
+        }
+
+        // ------------------------------------------------------------ sync
+        "sync.start" => {
+            let database = database()?;
+            let mut monitors = monitors().lock().map_err(|_| "sync state unavailable")?;
+            let mut started = 0;
+            for account in database.load_accounts().map_err(|e| e.to_string())? {
+                let Some(id) = account.id.filter(|_| account.enabled) else {
+                    continue;
+                };
+                if monitors.stops.contains_key(&id) {
+                    continue;
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                monitors.stops.insert(id, stop.clone());
+                mail::sync::spawn_account_monitor(
+                    account.clone(),
+                    database.clone(),
+                    monitors.sync_sender.clone(),
+                    stop.clone(),
+                );
+                mail::sync::spawn_outbox_monitor(
+                    account,
+                    database.clone(),
+                    monitors.outbox_sender.clone(),
+                    stop,
+                );
+                started += 1;
+            }
+            Ok(json!(started))
+        }
+        "sync.stop" => {
+            let mut monitors = monitors().lock().map_err(|_| "sync state unavailable")?;
+            for (_, stop) in monitors.stops.drain() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            Ok(json!(true))
+        }
+        "sync.folder" => {
+            let database = database()?;
+            let account = account(&database, arg_i64(&request, "account_id")?)?;
+            let folder = arg_str(&request, "folder")?.to_string();
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let remote = mail::imap::remote_name_for(&folders, account.id, &folder)
+                .ok_or("Unknown folder.")?;
+            let (sender, receiver) = async_channel::bounded(1);
+            mail::sync::spawn_folder_sync(account, database, remote, folder, sender);
+            let report = receiver
+                .recv_blocking()
+                .map_err(|_| "Folder sync stopped.")?;
+            match report.error {
+                Some(error) => Err(error),
+                None => Ok(json!({"fetched": report.fetched, "new_messages": report.new_messages})),
+            }
+        }
+        "search.server" => {
+            let database = database()?;
+            let query = arg_str(&request, "query")?;
+            let folder = request
+                .get("folder")
+                .and_then(Value::as_str)
+                .unwrap_or("Inbox");
+            let only = request.get("account_id").and_then(Value::as_i64);
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let (mut found, mut errors) = (0, Vec::new());
+            for account in database.load_accounts().map_err(|e| e.to_string())? {
+                if !account.enabled || only.is_some_and(|id| account.id != Some(id)) {
+                    continue;
+                }
+                let Some(remote) = mail::imap::remote_name_for(&folders, account.id, folder) else {
+                    continue;
+                };
+                let result = mail::credentials::load_auth_material(
+                    &account.email,
+                    "imap",
+                    &account.incoming.auth,
+                )
+                .map_err(|error| {
+                    mail::credentials::friendly_load_error("IMAP", &account.incoming.auth, &error)
+                })
+                .and_then(|auth| {
+                    mail::imap::search_folder(&account, &auth, &remote, folder, query, 50)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|messages| {
+                    found += messages.len();
+                    database
+                        .upsert_messages(&messages)
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(error) = result {
+                    errors.push(format!("{}: {error}", account.email));
+                }
+            }
+            Ok(json!({"found": found, "errors": errors}))
+        }
+
+        // ------------------------------------------------------------ sending
+        "send.queue" => {
+            let database = database()?;
+            let account_id = arg_i64(&request, "account_id")?;
+            let to = arg_str(&request, "to")?;
+            mail::validate_recipients(to)?;
+            let list = |name: &str| -> Result<Vec<String>> {
+                let text = request.get(name).and_then(Value::as_str).unwrap_or("");
+                mail::validate_recipients(text)
+            };
+            let attachments = request
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let send_at = match request.get("send_at").and_then(Value::as_str) {
+                Some(at) => DateTime::parse_from_rfc3339(at)
+                    .map_err(|_| "invalid send time")?
+                    .with_timezone(&Utc),
+                None => Utc::now(),
+            };
+            let id = mail::outbox::queue_send_at(
+                &database,
+                account_id,
+                to,
+                &list("cc")?,
+                &list("bcc")?,
+                request.get("subject").and_then(Value::as_str).unwrap_or(""),
+                request.get("body").and_then(Value::as_str).unwrap_or(""),
+                request.get("body_html").and_then(Value::as_str),
+                &attachments,
+                send_at,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!(id))
+        }
+        "outbox.send_due" => {
+            let database = database()?;
+            let account = account(&database, arg_i64(&request, "account_id")?)?;
+            let report = mail::sync::send_due_now(&account, &database);
+            Ok(json!({"sent": report.sent, "remaining": report.remaining, "error": report.error}))
+        }
+        "outbox.cancel" => {
+            let database = database()?;
+            match mail::sync::cancel_pending_send(&database, arg_i64(&request, "id")?)? {
+                Some(send) => {
+                    let value = to_json(&send)?;
+                    mail::outbox::remove_staged_files(&send);
+                    Ok(value)
+                }
+                None => Ok(Value::Null),
+            }
+        }
+        "outbox.list" => {
+            let sends = database()?.pending_sends(None).map_err(|e| e.to_string())?;
+            Ok(Value::Array(
+                sends
+                    .iter()
+                    .map(|send| {
+                        let mut value = serde_json::to_value(send).unwrap_or_default();
+                        value["scheduled"] = json!(mail::outbox::is_scheduled(send));
+                        value
+                    })
+                    .collect(),
+            ))
+        }
+        "outbox.retry" => {
+            database()?
+                .retry_pending_send(arg_i64(&request, "id")?)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+
+        // ------------------------------------------------------------ planner
+        "calendar.events" => to_json(planner::visible_events(&preferences::load(), &database()?)),
+        "calendar.sync" => Ok(json!(planner::sync_all(&preferences::load(), &database()?))),
+        "calendar.save" => {
+            let database = database()?;
+            let event: CalendarEvent = parse(arg(&request, "event")?, "event")?;
+            if event.id > 0 {
+                database
+                    .update_calendar_event(&event)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!(event.id))
+            } else {
+                Ok(json!(
+                    database
+                        .create_calendar_event(&event)
+                        .map_err(|e| e.to_string())?
+                ))
+            }
+        }
+        "calendar.delete" => {
+            database()?
+                .delete_calendar_event(arg_i64(&request, "id")?)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        "todos.list" => to_json(database()?.list_todo_items().map_err(|e| e.to_string())?),
+        "todos.save" => {
+            let database = database()?;
+            let todo: TodoItem = parse(arg(&request, "todo")?, "todo")?;
+            if todo.id > 0 {
+                database
+                    .update_todo_item(&todo)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!(todo.id))
+            } else {
+                Ok(json!(
+                    database
+                        .create_todo_item(&todo)
+                        .map_err(|e| e.to_string())?
+                ))
+            }
+        }
+        "todos.complete" => {
+            let completed = arg(&request, "completed")?
+                .as_bool()
+                .ok_or("completed must be true or false")?;
+            database()?
+                .set_todo_completed(arg_i64(&request, "id")?, completed)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        "todos.delete" => {
+            database()?
+                .delete_todo_item(arg_i64(&request, "id")?)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+
+        // ------------------------------------------------------------ snooze
+        "snooze" => {
+            database()?
+                .snooze_message(arg_i64(&request, "id")?, arg_str(&request, "until")?)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        "snooze.cancel" => {
+            database()?
+                .unsnooze_message(arg_i64(&request, "id")?)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        "snooze.wake" => {
+            let database = database()?;
+            let woke = database
+                .wake_snoozed(&Utc::now().to_rfc3339())
+                .map_err(|e| e.to_string())?;
+            for (id, account_id, folder, _, _) in &woke {
+                let _ = database.set_unread(*id, true);
+                if account_id.is_some() {
+                    let _ = database.queue_action(
+                        *account_id,
+                        Some(*id),
+                        "read",
+                        &json!({"value": true, "folder": folder}).to_string(),
+                    );
+                }
+            }
+            Ok(Value::Array(
+                woke.into_iter().map(|(id, _, _, subject, sender)| json!({"id": id, "subject": subject, "sender": sender})).collect(),
+            ))
+        }
+
+        // ------------------------------------------------------------ settings & backup
+        "preferences.get" => to_json(preferences::load()),
+        "preferences.set" => {
+            let value: preferences::Preferences =
+                parse(arg(&request, "preferences")?, "preferences")?;
+            preferences::save(&value).map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        "backup.create" => {
+            let database = database()?;
+            let include = request
+                .get("include_secrets")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let secrets = if include {
+                backup::collect_secrets(&database, &preferences::load())
+            } else {
+                Vec::new()
+            };
+            let manifest = backup::create_backup(
+                &backup::Locations::current(),
+                &PathBuf::from(arg_str(&request, "path")?),
+                arg_str(&request, "passphrase")?,
+                &secrets,
+                include,
+            )
+            .map_err(|e| e.to_string())?;
+            to_json(&manifest)
+        }
+        "backup.stage" => {
+            let staged = backup::stage_restore(
+                &backup::Locations::current(),
+                &PathBuf::from(arg_str(&request, "path")?),
+                arg_str(&request, "passphrase")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let keyring = backup::store_secrets(&staged.secrets).err();
+            Ok(
+                json!({"manifest": to_json(&staged.manifest)?, "secrets": staged.secrets.len(), "keyring_error": keyring}),
+            )
+        }
+        other => Err(format!("unknown command {other}")),
+    }
+}
