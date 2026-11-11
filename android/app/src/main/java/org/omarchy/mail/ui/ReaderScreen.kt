@@ -411,7 +411,7 @@ private fun OutboxReader(model: AppViewModel, summary: MessageSummary) {
                         val pulled = runCatching { Core.get<PendingSend?>("outbox.cancel", args { put("id", item.id) }) }.getOrNull() ?: return@launch
                         model.reload()
                         model.replaceTop(Screen.Compose(ComposeRequest.Prefill(pulled.accountId, pulled.to, pulled.cc.joinToString(", "),
-                            pulled.bcc.joinToString(", "), pulled.subject, pulled.body, pulled.attachments.map { it.path })))
+                            pulled.bcc.joinToString(", "), pulled.subject, pulled.body, pulled.attachments.map { it.path }, pulled.bodyHtml)))
                     }
                 }) { Text("Edit") }
                 OutlinedButton(onClick = { confirmDiscard = true }) { Text("Discard") }

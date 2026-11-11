@@ -1,6 +1,12 @@
 package org.omarchy.mail.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -190,7 +196,7 @@ private fun Todos(todos: List<TodoItem>, onOpen: (TodoItem) -> Unit, onToggle: (
             ListItem(
                 leadingContent = { Checkbox(todo.completed, { onToggle(todo) }) },
                 headlineContent = { Text(todo.title, textDecoration = if (todo.completed) TextDecoration.LineThrough else null) },
-                supportingContent = todo.dueAt?.let { { Text("Due ${it.take(16)}") } },
+                supportingContent = todo.dueAt?.take(10)?.let { day -> { Text("Due " + (runCatching { LocalDate.parse(day).format(DateTimeFormatter.ofPattern("EEE d MMM")) }.getOrDefault(day))) } },
                 modifier = Modifier.clickable { onOpen(todo) },
             )
         }
@@ -199,28 +205,51 @@ private fun Todos(todos: List<TodoItem>, onOpen: (TodoItem) -> Unit, onToggle: (
 
 @Composable
 private fun EventDialog(event: CalendarEvent, onDismiss: () -> Unit, onDelete: (() -> Unit)?, onSave: (CalendarEvent) -> Unit) {
+    val now = java.time.LocalDateTime.now().withSecond(0).withNano(0)
     var title by remember { mutableStateOf(event.title) }
-    var starts by remember { mutableStateOf(event.startsAt) }
-    var ends by remember { mutableStateOf(event.endsAt) }
+    var starts by remember { mutableStateOf(Format.plannerDate(event.startsAt) ?: now) }
+    var ends by remember { mutableStateOf(Format.plannerDate(event.endsAt) ?: starts.plusHours(1)) }
+    var allDay by remember {
+        mutableStateOf(starts.toLocalTime() == java.time.LocalTime.MIDNIGHT && ends.toLocalTime() == java.time.LocalTime.MIDNIGHT && ends.isAfter(starts))
+    }
     var location by remember { mutableStateOf(event.location) }
     var notes by remember { mutableStateOf(event.notes) }
-    val valid = title.isNotBlank() && Format.plannerDate(starts) != null && Format.plannerDate(ends)?.let { e -> !e.isBefore(Format.plannerDate(starts)) } == true
+    // All-day events end at midnight after their last day; show that last day instead.
+    val shownEnd = if (allDay) ends.minusDays(1) else ends
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (event.id > 0) "Edit event" else "New event") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(starts, { starts = it }, label = { Text("Starts (yyyy-mm-dd hh:mm)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    isError = Format.plannerDate(starts) == null)
-                OutlinedTextField(ends, { ends = it }, label = { Text("Ends") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    isError = Format.plannerDate(ends) == null)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("All day", Modifier.weight(1f))
+                    Switch(allDay, { on ->
+                        allDay = on
+                        if (on) {
+                            starts = starts.toLocalDate().atStartOfDay()
+                            ends = maxOf(ends.toLocalDate(), starts.toLocalDate()).plusDays(1).atStartOfDay()
+                        } else {
+                            starts = starts.withHour(9); ends = starts.plusHours(1)
+                        }
+                    })
+                }
+                DateTimeField("Starts", starts, showTime = !allDay) { picked ->
+                    val length = java.time.Duration.between(starts, ends)
+                    starts = picked; ends = picked.plus(length)
+                }
+                DateTimeField("Ends", shownEnd, showTime = !allDay) { picked ->
+                    ends = if (allDay) picked.toLocalDate().plusDays(1).atStartOfDay() else picked
+                }
                 OutlinedTextField(location, { location = it }, label = { Text("Location") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(notes, { notes = it }, label = { Text("Notes") }, minLines = 2, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
-            TextButton(enabled = valid, onClick = { onSave(event.copy(title = title.trim(), startsAt = starts.trim(), endsAt = ends.trim(), location = location.trim(), notes = notes)) }) { Text("Save") }
+            TextButton(enabled = title.isNotBlank() && ends.isAfter(starts), onClick = {
+                onSave(event.copy(title = title.trim(), startsAt = starts.format(Format.planner), endsAt = ends.format(Format.planner),
+                    location = location.trim(), notes = notes))
+            }) { Text("Save") }
         },
         dismissButton = {
             Row {
@@ -234,22 +263,25 @@ private fun EventDialog(event: CalendarEvent, onDismiss: () -> Unit, onDelete: (
 @Composable
 private fun TodoDialog(todo: TodoItem, onDismiss: () -> Unit, onDelete: (() -> Unit)?, onSave: (TodoItem) -> Unit) {
     var title by remember { mutableStateOf(todo.title) }
-    var due by remember { mutableStateOf(todo.dueAt?.take(16) ?: "") }
+    var due by remember { mutableStateOf(todo.dueAt?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }) }
     var notes by remember { mutableStateOf(todo.notes) }
-    val dueValid = due.isBlank() || Format.plannerDate(due) != null
+    var picking by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (todo.id > 0) "Edit todo" else "New todo") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(due, { due = it }, label = { Text("Due (yyyy-mm-dd hh:mm, optional)") }, singleLine = true,
-                    isError = !dueValid, modifier = Modifier.fillMaxWidth())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Due", Modifier.weight(1f))
+                    OutlinedButton(onClick = { picking = true }) { Text(due?.format(DateTimeFormatter.ofPattern("EEE d MMM yyyy")) ?: "No date") }
+                    if (due != null) IconButton(onClick = { due = null }) { Icon(Icons.Default.Close, "Clear due date") }
+                }
                 OutlinedTextField(notes, { notes = it }, label = { Text("Notes") }, minLines = 2, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
-            TextButton(enabled = title.isNotBlank() && dueValid, onClick = { onSave(todo.copy(title = title.trim(), dueAt = due.trim().ifBlank { null }, notes = notes)) }) { Text("Save") }
+            TextButton(enabled = title.isNotBlank(), onClick = { onSave(todo.copy(title = title.trim(), dueAt = due?.toString(), notes = notes)) }) { Text("Save") }
         },
         dismissButton = {
             Row {
@@ -258,4 +290,5 @@ private fun TodoDialog(todo: TodoItem, onDismiss: () -> Unit, onDelete: (() -> U
             }
         },
     )
+    if (picking) DatePick(due ?: LocalDate.now(), { picking = false }) { due = it }
 }

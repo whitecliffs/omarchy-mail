@@ -44,7 +44,8 @@ sealed interface ComposeRequest {
     data class Forward(val id: Long) : ComposeRequest
     data class Draft(val id: Long) : ComposeRequest
     data class Prefill(val accountId: Long?, val to: String, val cc: String = "", val bcc: String = "",
-                       val subject: String = "", val body: String = "", val attachments: List<String> = emptyList()) : ComposeRequest
+                       val subject: String = "", val body: String = "", val attachments: List<String> = emptyList(),
+                       val bodyHtml: String? = null) : ComposeRequest
 }
 
 sealed interface Screen {
@@ -58,10 +59,11 @@ sealed interface Screen {
 
 /** A message ready to queue. */
 data class Outgoing(val accountId: Long, val to: String, val cc: String, val bcc: String, val subject: String,
-                    val body: String, val attachments: List<String>) {
+                    val body: String, val attachments: List<String>, val bodyHtml: String? = null) {
     fun arguments(sendAt: Instant) = args {
         put("account_id", accountId); put("to", to); put("cc", cc); put("bcc", bcc)
         put("subject", subject); put("body", body); put("send_at", sendAt.toString())
+        bodyHtml?.let { put("body_html", it) }
         put("attachments", JsonArray(attachments.map { JsonPrimitive(it) }))
     }
 }
@@ -346,7 +348,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (send == null) { status = "Too late to undo · the message was already sent"; return@launch }
             status = "Sending undone"
             open(Screen.Compose(ComposeRequest.Prefill(send.accountId, send.to, send.cc.joinToString(", "),
-                send.bcc.joinToString(", "), send.subject, send.body, send.attachments.map { it.path })))
+                send.bcc.joinToString(", "), send.subject, send.body, send.attachments.map { it.path }, send.bodyHtml)))
             refreshCounts()
         }
     }

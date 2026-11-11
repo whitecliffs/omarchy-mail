@@ -87,9 +87,17 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
     var fromMenu by remember { mutableStateOf(false) }
     var moreMenu by remember { mutableStateOf(false) }
     var ready by remember { mutableStateOf(false) }
+    var rich by remember { mutableStateOf(false) }
+    val editor = rememberRichEditorState()
+    val currentBody: () -> String = { if (rich) editor.text else body }
+    val currentHtml: () -> String? = { if (rich) editor.html else null }
 
     LaunchedEffect(Unit) {
         contacts = runCatching { Core.get<List<Contact>>("contacts.list") }.getOrDefault(emptyList())
+        val prefersRich = runCatching {
+            Core.raw("preferences.get").jsonObject["compose_rich_text"]?.jsonPrimitive?.content == "true"
+        }.getOrDefault(false)
+        var quote: String? = null
         suspend fun detail(id: Long) = runCatching { Core.get<MessageDetail>("message.get", args { put("id", id) }) }.getOrNull()
         when (request) {
             ComposeRequest.New -> {}
@@ -97,6 +105,7 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
                 accountId = request.accountId ?: accountId
                 to = request.to; cc = request.cc; bcc = request.bcc; subject = request.subject; body = request.body
                 attachments += request.attachments
+                request.bodyHtml?.let { html -> rich = true; editor.setHtml(html) }
             }
             is ComposeRequest.Reply -> detail(request.id)?.let { message ->
                 accountId = message.accountId ?: accountId
@@ -106,14 +115,17 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
                     cc = message.recipients.split(',', ';').map { it.trim() }.filter { it.isNotBlank() && (own.isEmpty() || !it.lowercase().contains(own)) }.joinToString(", ")
                 }
                 subject = if (message.subject.lowercase().startsWith("re:")) message.subject else "Re: ${message.subject}"
-                body = "\n\nOn ${Format.fullDate(message.receivedAt)}, ${message.senderName.ifBlank { message.senderEmail }} wrote:\n" +
-                    message.body.lines().joinToString("\n") { "> $it" }
+                val intro = "On ${Format.fullDate(message.receivedAt)}, ${message.senderName.ifBlank { message.senderEmail }} wrote:"
+                body = "\n\n$intro\n" + message.body.lines().joinToString("\n") { "> $it" }
+                quote = "<br><br><div>${plainToHtml(intro)}</div><blockquote>${plainToHtml(message.body)}</blockquote>"
             }
             is ComposeRequest.Forward -> detail(request.id)?.let { message ->
                 accountId = message.accountId ?: accountId
                 subject = if (message.subject.lowercase().startsWith("fwd:")) message.subject else "Fwd: ${message.subject}"
-                body = "\n\n---------- Forwarded message ----------\nFrom: ${message.senderName} <${message.senderEmail}>\n" +
-                    "Date: ${Format.fullDate(message.receivedAt)}\nSubject: ${message.subject}\n\n${message.body}"
+                val header = "---------- Forwarded message ----------\nFrom: ${message.senderName} <${message.senderEmail}>\n" +
+                    "Date: ${Format.fullDate(message.receivedAt)}\nSubject: ${message.subject}"
+                body = "\n\n$header\n\n${message.body}"
+                quote = "<br><br><div>${plainToHtml(header)}</div><br>" + (message.bodyHtml ?: plainToHtml(message.body))
                 attachments += message.attachments.filter { it.contentId == null && File(it.cachePath).exists() }.map { it.cachePath }
             }
             is ComposeRequest.Draft -> detail(request.id)?.let { message ->
@@ -127,19 +139,25 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
                     }
                 }
                 subject = message.subject; body = message.body
+                message.bodyHtml?.let { html -> rich = true; editor.setHtml(html) }
                 attachments += message.attachments.filter { File(it.cachePath).exists() }.map { it.cachePath }
             }
+        }
+        if (prefersRich && !rich) {
+            rich = true
+            editor.setHtml(quote ?: plainToHtml(body))
         }
         showCc = cc.isNotBlank() || bcc.isNotBlank()
         ready = true
     }
 
     suspend fun saveDraft(): Boolean {
-        if ((to + cc + bcc + subject + body).isBlank()) return false
+        if ((to + cc + bcc + subject + currentBody()).isBlank()) return false
         draftId = runCatching {
             Core.raw("drafts.save", args {
                 accountId?.let { put("account_id", it) }; draftId?.let { put("id", it) }
-                put("to", to); put("cc", cc); put("bcc", bcc); put("subject", subject); put("body", body)
+                put("to", to); put("cc", cc); put("bcc", bcc); put("subject", subject); put("body", currentBody())
+                currentHtml()?.let { put("body_html", it) }
             }).jsonPrimitive.content.toLong()
         }.getOrDefault(draftId)
         return true
@@ -148,7 +166,7 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
     // Autosave a few seconds after typing stops.
     LaunchedEffect(ready) {
         if (!ready) return@LaunchedEffect
-        snapshotFlow { listOf(to, cc, bcc, subject, body) }.debounce(3000).collect { saveDraft() }
+        snapshotFlow { listOf(to, cc, bcc, subject, body, editor.html) }.debounce(3000).collect { saveDraft() }
     }
 
     fun close(keepDraft: Boolean) {
@@ -164,7 +182,7 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
         val account = accountId ?: return run { model.status = "Add an account before sending" }
         if (to.isBlank()) return run { model.status = "Add at least one recipient" }
         val draft = draftId
-        model.send(Outgoing(account, to, cc, bcc, subject, body, attachments.toList()), at)
+        model.send(Outgoing(account, to, cc, bcc, subject, currentBody(), attachments.toList(), currentHtml()), at)
         scope.launch { draft?.let { runCatching { Core.run("drafts.delete", args { put("id", it) }) } } }
         model.back()
     }
@@ -187,6 +205,11 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
                         Format.laterChoices(includeLaterToday = false).forEach { (label, at) ->
                             DropdownMenuItem(text = { Text("Send later: $label · ${Format.dayTime(at)}") }, onClick = { moreMenu = false; send(at) })
                         }
+                        DropdownMenuItem(text = { Text(if (rich) "Switch to plain text" else "Switch to formatted text") }, onClick = {
+                            moreMenu = false
+                            if (rich) { body = editor.text.trimEnd(); rich = false }
+                            else { editor.setHtml(plainToHtml(body)); rich = true }
+                        })
                         DropdownMenuItem(text = { Text(if (showCc) "Hide Cc/Bcc" else "Show Cc/Bcc") }, onClick = { moreMenu = false; showCc = !showCc })
                         DropdownMenuItem(text = { Text("Insert signature") }, onClick = {
                             moreMenu = false
@@ -195,7 +218,12 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
                                 val prefs = Core.raw("preferences.get").jsonObject
                                 val saved = (prefs["signatures"] as? JsonObject)?.get(account.email)?.jsonPrimitive?.content?.trim().orEmpty()
                                 val signature = saved.ifBlank { "-- \n${account.label}" }
-                                if (!body.contains(signature)) body += (if (body.isBlank()) "" else "\n\n") + signature
+                                val htmlSignature = (prefs["html_signatures"] as? JsonObject)?.get(account.email)?.jsonPrimitive?.content?.trim().orEmpty()
+                                if (rich) {
+                                    editor.appendHtml("<br><br>" + htmlSignature.ifBlank { plainToHtml(signature) })
+                                } else if (!body.contains(signature)) {
+                                    body += (if (body.isBlank()) "" else "\n\n") + signature
+                                }
                             }
                         })
                         DropdownMenuItem(text = { Text("Discard") }, onClick = { moreMenu = false; close(keepDraft = false) })
@@ -207,7 +235,7 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
         Column(Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState())) {
             Row(Modifier.fillMaxWidth().clickable { fromMenu = true }.padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text("From", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(64.dp))
+                Text("From", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(80.dp))
                 Text(model.accounts.firstOrNull { it.id == accountId }?.let { "${it.label} <${it.email}>" } ?: "No account")
                 DropdownMenu(expanded = fromMenu, onDismissRequest = { fromMenu = false }) {
                     model.accounts.forEach { account ->
@@ -230,7 +258,7 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
                     }
                 }
             }
-            TextField(
+            if (rich) RichEditor(editor, Modifier.fillMaxWidth()) else TextField(
                 value = body, onValueChange = { body = it },
                 placeholder = { Text("Message") },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -252,7 +280,7 @@ private fun clearFieldColors() = TextFieldDefaults.colors(
 private fun HeaderField(label: String, value: String, onChange: (String) -> Unit, options: KeyboardOptions = KeyboardOptions.Default,
                         onFocus: (Boolean) -> Unit = {}) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
-        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(52.dp))
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false, modifier = Modifier.width(64.dp))
         TextField(value, onChange, singleLine = true, keyboardOptions = options, colors = clearFieldColors(),
             modifier = Modifier.fillMaxWidth().onFocusChanged { onFocus(it.isFocused) })
     }
@@ -271,7 +299,7 @@ private fun AddressRow(label: String, value: String, onChange: (String) -> Unit,
     (prefix + inner).take(5).forEach { contact ->
         Text(contact.formatted, modifier = Modifier.fillMaxWidth()
             .clickable { onChange((if (done.isBlank()) "" else "$done ") + contact.formatted + ", ") }
-            .padding(start = 68.dp, end = 16.dp, top = 10.dp, bottom = 10.dp))
+            .padding(start = 96.dp, end = 16.dp, top = 10.dp, bottom = 10.dp))
     }
     HorizontalDivider()
 }

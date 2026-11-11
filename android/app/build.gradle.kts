@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
@@ -20,12 +22,18 @@ android {
 
     signingConfigs {
         getByName("debug")
-        val releaseStore = file(System.getProperty("user.home") + "/.config/omarchy-mail-deploy/android-release.keystore")
-        if (releaseStore.exists()) create("release") {
+        // The release key and its password live outside the repository.
+        val deploy = file(System.getProperty("user.home") + "/.config/omarchy-mail-deploy")
+        val releaseStore = deploy.resolve("android-release.keystore")
+        val secrets = Properties().apply {
+            deploy.resolve("android-keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+        }
+        val password = System.getenv("OMARCHY_MAIL_KEYSTORE_PASSWORD") ?: secrets.getProperty("storePassword")
+        if (releaseStore.exists() && password != null) create("release") {
             storeFile = releaseStore
-            storePassword = System.getenv("OMARCHY_MAIL_KEYSTORE_PASSWORD") ?: "omarchy-mail"
+            storePassword = password
             keyAlias = "omarchy-mail"
-            keyPassword = System.getenv("OMARCHY_MAIL_KEYSTORE_PASSWORD") ?: "omarchy-mail"
+            keyPassword = password
         }
     }
 

@@ -27,6 +27,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -87,6 +89,7 @@ fun SettingsScreen(model: AppViewModel) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var prefs by remember { mutableStateOf<JsonObject?>(null) }
+    val saveLock = remember { kotlinx.coroutines.sync.Mutex() }
     var passphrase by remember { mutableStateOf<PassphraseRequest?>(null) }
     var restartPrompt by remember { mutableStateOf<String?>(null) }
     var signatureFor by remember { mutableStateOf<Account?>(null) }
@@ -98,8 +101,9 @@ fun SettingsScreen(model: AppViewModel) {
         val current = prefs ?: return
         val next = JsonObject(current + (key to value))
         prefs = next
+        // Saves run one at a time, in order, so a quick second change can't be lost.
         scope.launch {
-            runCatching { Core.run("preferences.set", args { put("preferences", next) }) }
+            saveLock.withLock { runCatching { Core.run("preferences.set", args { put("preferences", next) }) } }
                 .onFailure { snackbar.showSnackbar(it.message ?: "Couldn’t save settings") }
         }
     }
@@ -153,6 +157,7 @@ fun SettingsScreen(model: AppViewModel) {
             ChoiceRow("Event reminders", number("reminder_minutes") ?: 0, listOf(0, 5, 10, 15, 30, 60), { if (it == 0) "Off" else "$it minutes before" }) {
                 update("reminder_minutes", if (it == 0) kotlinx.serialization.json.JsonNull else JsonPrimitive(it))
             }
+            ToggleRow("Write formatted (HTML) messages", flag("compose_rich_text", false)) { update("compose_rich_text", JsonPrimitive(it)) }
             model.accounts.forEach { account ->
                 ListItem(headlineContent = { Text("Signature") }, supportingContent = { Text(account.email) },
                     modifier = Modifier.clickable { signatureFor = account })
@@ -160,13 +165,7 @@ fun SettingsScreen(model: AppViewModel) {
             HorizontalDivider()
 
             Section("Calendars")
-            val icloud = prefs?.get("icloud_calendar")?.let { it !is kotlinx.serialization.json.JsonNull } == true
-            val google = prefs?.get("google_calendar")?.let { it !is kotlinx.serialization.json.JsonNull } == true
-            val tasks = prefs?.get("google_tasks")?.let { it !is kotlinx.serialization.json.JsonNull } == true
-            ListItem(
-                headlineContent = { Text(listOfNotNull("iCloud".takeIf { icloud }, "Google".takeIf { google }, "Google Tasks".takeIf { tasks }).joinToString(", ").ifEmpty { "None connected" }) },
-                supportingContent = { Text("Connect calendars in the desktop app, then restore its backup here.") },
-            )
+            CalendarSettings(prefs, ::update) { message -> scope.launch { snackbar.showSnackbar(message) } }
             HorizontalDivider()
 
             Section("Backup")
@@ -226,19 +225,37 @@ fun SettingsScreen(model: AppViewModel) {
 
     signatureFor?.let { account ->
         val signatures = prefs?.get("signatures") as? JsonObject ?: JsonObject(emptyMap())
+        val htmlSignatures = prefs?.get("html_signatures") as? JsonObject ?: JsonObject(emptyMap())
         var text by remember(account) { mutableStateOf(signatures[account.email]?.jsonPrimitive?.content ?: "") }
+        val savedHtml = htmlSignatures[account.email]?.jsonPrimitive?.content.orEmpty()
+        var formatted by remember(account) { mutableStateOf(savedHtml.isNotBlank()) }
+        val editor = rememberRichEditorState(savedHtml.ifBlank { plainToHtml(text) })
         AlertDialog(
             onDismissRequest = { signatureFor = null },
             title = { Text("Signature") },
             text = {
                 Column {
                     Text(account.email, style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(text, { text = it }, minLines = 4, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+                        FilterChip(!formatted, { formatted = false }, label = { Text("Plain") })
+                        FilterChip(formatted, { formatted = true }, label = { Text("Formatted") })
+                    }
+                    if (formatted) RichEditor(editor, Modifier.fillMaxWidth(), minHeight = 160.dp, placeholder = "Signature")
+                    else OutlinedTextField(text, { text = it }, minLines = 4, modifier = Modifier.fillMaxWidth())
+                    Text("Formatted signatures are used when writing formatted messages.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp))
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    update("signatures", JsonObject(signatures + (account.email to JsonPrimitive(text))))
+                    if (formatted) {
+                        val html = if (editor.text.isBlank()) null else editor.html
+                        update("html_signatures", JsonObject(if (html == null) htmlSignatures - account.email else htmlSignatures + (account.email to JsonPrimitive(html))))
+                        if (text.isBlank()) update("signatures", JsonObject(signatures + (account.email to JsonPrimitive(editor.text.trim()))))
+                    } else {
+                        update("signatures", JsonObject(signatures + (account.email to JsonPrimitive(text))))
+                    }
                     signatureFor = null
                 }) { Text("Save") }
             },
