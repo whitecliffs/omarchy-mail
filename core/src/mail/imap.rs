@@ -30,6 +30,9 @@ pub struct RemoteFolder {
     pub unread_count: u32,
 }
 
+/// (uidvalidity, uid) pairs already stored for a folder.
+pub type KnownUids = std::collections::HashSet<(u32, u32)>;
+
 #[derive(Debug, Clone)]
 pub struct SyncSnapshot {
     pub messages: Vec<Message>,
@@ -37,6 +40,9 @@ pub struct SyncSnapshot {
     pub uidvalidity: Option<u32>,
     pub all_uids: Vec<u32>,
     pub skipped_messages: usize,
+    /// Read/starred state of recent messages that are already stored
+    /// locally, as (uid, unread, starred); only new messages are downloaded.
+    pub flags: Vec<(u32, bool, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,18 +104,19 @@ pub fn sync_inbox(
     account: &Account,
     auth: &AuthMaterial,
     limit: usize,
+    known: &KnownUids,
 ) -> Result<SyncSnapshot, ImapError> {
     let tls = TlsConnector::builder().build()?;
     match account.incoming.security {
         SecurityMode::Tls => {
             let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
-            sync_client(client, account, auth, "INBOX", "Inbox", limit, true)
+            sync_client(client, account, auth, "INBOX", "Inbox", limit, true, known)
         }
         SecurityMode::StartTls => {
             let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
-            sync_client(client, account, auth, "INBOX", "Inbox", limit, true)
+            sync_client(client, account, auth, "INBOX", "Inbox", limit, true, known)
         }
         SecurityMode::None => {
             let stream =
@@ -118,7 +125,7 @@ pub fn sync_inbox(
             client
                 .read_greeting()
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
-            sync_client(client, account, auth, "INBOX", "Inbox", limit, true)
+            sync_client(client, account, auth, "INBOX", "Inbox", limit, true, known)
         }
     }
 }
@@ -301,18 +308,37 @@ pub fn sync_folder(
     remote_name: &str,
     local_name: &str,
     limit: usize,
+    known: &KnownUids,
 ) -> Result<SyncSnapshot, ImapError> {
     let tls = TlsConnector::builder().build()?;
     let snapshot = match account.incoming.security {
         SecurityMode::Tls => {
             let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
-            sync_client(client, account, auth, remote_name, local_name, limit, false)?
+            sync_client(
+                client,
+                account,
+                auth,
+                remote_name,
+                local_name,
+                limit,
+                false,
+                known,
+            )?
         }
         SecurityMode::StartTls => {
             let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
-            sync_client(client, account, auth, remote_name, local_name, limit, false)?
+            sync_client(
+                client,
+                account,
+                auth,
+                remote_name,
+                local_name,
+                limit,
+                false,
+                known,
+            )?
         }
         SecurityMode::None => {
             let stream =
@@ -321,7 +347,16 @@ pub fn sync_folder(
             client
                 .read_greeting()
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
-            sync_client(client, account, auth, remote_name, local_name, limit, false)?
+            sync_client(
+                client,
+                account,
+                auth,
+                remote_name,
+                local_name,
+                limit,
+                false,
+                known,
+            )?
         }
     };
     Ok(snapshot)
@@ -884,6 +919,7 @@ fn sync_client<T: Read + Write>(
     local_name: &str,
     limit: usize,
     discover_folders: bool,
+    known: &KnownUids,
 ) -> Result<SyncSnapshot, ImapError> {
     let mut session = authenticate(client, account, auth)?;
     let mut folders = if discover_folders {
@@ -919,13 +955,38 @@ fn sync_client<T: Read + Write>(
     all_uids.sort_unstable_by(|left, right| right.cmp(left));
     let mut selected = all_uids.clone();
     selected.truncate(limit);
-    let sequence = selected
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
     let mut messages = Vec::new();
     let mut skipped_messages = 0;
+    let mut flags = Vec::new();
+    // Messages already stored locally only need their flags refreshed.
+    let (cached, fresh): (Vec<u32>, Vec<u32>) = selected
+        .iter()
+        .partition(|uid| uidvalidity.is_some_and(|validity| known.contains(&(validity, **uid))));
+    let join = |uids: &[u32]| {
+        uids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    if !cached.is_empty() {
+        let fetches = session
+            .uid_fetch(join(&cached), "FLAGS")
+            .map_err(|error| ImapError::Protocol(error.to_string()))?;
+        for fetch in fetches.iter() {
+            if let Some(uid) = fetch.uid {
+                let unread = !fetch
+                    .flags()
+                    .iter()
+                    .any(|flag| matches!(flag, imap::types::Flag::Seen));
+                let starred = fetch
+                    .flags()
+                    .iter()
+                    .any(|flag| matches!(flag, imap::types::Flag::Flagged));
+                flags.push((uid, unread, starred));
+            }
+        }
+    }
+    let sequence = join(&fresh);
     if !sequence.is_empty() {
         let fetches = session
             .uid_fetch(sequence, "(BODY.PEEK[] FLAGS INTERNALDATE)")
@@ -947,6 +1008,7 @@ fn sync_client<T: Read + Write>(
         uidvalidity,
         all_uids,
         skipped_messages,
+        flags,
     })
 }
 
@@ -1539,6 +1601,7 @@ mod tests {
             &account,
             &AuthMaterial::Password("test-password".into()),
             250,
+            &KnownUids::new(),
         )
         .expect("IMAP sync");
 
@@ -1566,6 +1629,36 @@ mod tests {
             Some(1)
         );
         assert!(snapshot.folders.iter().any(|folder| folder.kind == "sent"));
+    }
+
+    #[test]
+    fn downloads_only_new_messages_and_refreshes_flags_for_the_rest() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
+        let port = listener.local_addr().expect("server address").port();
+        let server = thread::spawn(move || run_fake_imap_server(listener));
+        let mut account = Account::new("jim@example.com", "Jim");
+        account.id = Some(42);
+        account.incoming = ServerConfig {
+            hostname: "127.0.0.1".into(),
+            port,
+            security: SecurityMode::None,
+            username: "jim@example.com".into(),
+            auth: crate::models::AuthMethod::Password,
+        };
+        // UID 1 is already stored; a different UIDVALIDITY doesn't count.
+        let known = KnownUids::from([(42, 1), (7, 2)]);
+        let snapshot = sync_inbox(
+            &account,
+            &AuthMaterial::Password("test-password".into()),
+            250,
+            &known,
+        )
+        .expect("IMAP sync");
+        server.join().expect("server thread").expect("IMAP server");
+        assert_eq!(snapshot.all_uids, vec![2, 1]);
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].remote_uid, Some(2));
+        assert_eq!(snapshot.flags, vec![(1, true, true)]);
     }
 
     #[test]
@@ -2090,23 +2183,45 @@ mod tests {
                     write_tagged(&mut stream, tag, "OK UID SEARCH completed")?;
                 }
                 "UID" if line.to_ascii_uppercase().contains("FETCH") => {
-                    assert!(line.to_ascii_uppercase().contains("BODY.PEEK[]"));
-                    write_fetch(
-                        &mut stream,
-                        2,
-                        2,
-                        "\\Seen",
-                        message_two,
-                        "01-Sep-2026 12:00:00 +0000",
-                    )?;
-                    write_fetch(
-                        &mut stream,
-                        1,
-                        1,
-                        "\\Flagged",
-                        message_one,
-                        "31-Aug-2026 12:00:00 +0000",
-                    )?;
+                    let wanted = line
+                        .split_whitespace()
+                        .nth(3)
+                        .unwrap_or_default()
+                        .split(',')
+                        .map(str::to_string)
+                        .collect::<Vec<_>>();
+                    if !line.to_ascii_uppercase().contains("BODY.PEEK[]") {
+                        // Flags-only refresh of messages the client already has.
+                        for (uid, flags) in [("2", "\\Seen"), ("1", "\\Flagged")] {
+                            if wanted.iter().any(|w| w == uid) {
+                                stream.write_all(
+                                    format!("* {uid} FETCH (UID {uid} FLAGS ({flags}))\r\n")
+                                        .as_bytes(),
+                                )?;
+                            }
+                        }
+                    } else {
+                        if wanted.iter().any(|w| w == "2") {
+                            write_fetch(
+                                &mut stream,
+                                2,
+                                2,
+                                "\\Seen",
+                                message_two,
+                                "01-Sep-2026 12:00:00 +0000",
+                            )?;
+                        }
+                        if wanted.iter().any(|w| w == "1") {
+                            write_fetch(
+                                &mut stream,
+                                1,
+                                1,
+                                "\\Flagged",
+                                message_one,
+                                "31-Aug-2026 12:00:00 +0000",
+                            )?;
+                        }
+                    }
                     write_tagged(&mut stream, tag, "OK UID FETCH completed")?;
                 }
                 "LOGOUT" => {

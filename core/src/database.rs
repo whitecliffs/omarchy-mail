@@ -638,6 +638,60 @@ impl Database {
         Ok(inserted)
     }
 
+    /// The (uidvalidity, uid) pairs already stored for one folder.
+    pub fn known_remote_uids(
+        &self,
+        account_id: Option<i64>,
+        folder: &str,
+    ) -> Result<std::collections::HashSet<(u32, u32)>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT uidvalidity, remote_uid FROM messages
+             WHERE account_id IS ?1 AND folder = ?2
+               AND uidvalidity IS NOT NULL AND remote_uid IS NOT NULL",
+        )?;
+        let rows = statement.query_map(params![account_id, folder], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stores a sync result: new messages plus the server's read/starred
+    /// state for messages already here. Returns how many were new.
+    pub fn save_sync(
+        &self,
+        messages: &[Message],
+        account_id: Option<i64>,
+        folder: &str,
+        uidvalidity: Option<u32>,
+        flags: &[(u32, bool, bool)],
+    ) -> Result<usize> {
+        if let Some(uidvalidity) = uidvalidity
+            && !flags.is_empty()
+        {
+            let mut connection = self.connection()?;
+            let transaction = connection.transaction()?;
+            for (uid, unread, starred) in flags {
+                // Only touch rows that changed, so the search index is left alone.
+                transaction.execute(
+                    "UPDATE messages SET unread = ?1, starred = ?2
+                     WHERE account_id IS ?3 AND folder = ?4 AND remote_uid = ?5 AND uidvalidity = ?6
+                       AND (unread != ?1 OR starred != ?2)",
+                    params![
+                        *unread as i64,
+                        *starred as i64,
+                        account_id,
+                        folder,
+                        uid,
+                        uidvalidity
+                    ],
+                )?;
+            }
+            transaction.commit()?;
+        }
+        self.upsert_messages(messages)
+    }
+
     pub fn list_messages(&self, account_id: Option<i64>, folder: &str) -> Result<Vec<Message>> {
         self.list_messages_filtered(account_id, Some(folder), false)
     }
@@ -2924,6 +2978,46 @@ mod tests {
                 .iter()
                 .all(|message| { second.iter().all(|other| message.id != other.id) })
         );
+    }
+
+    #[test]
+    fn save_sync_updates_flags_of_stored_messages() {
+        let directory = tempdir().expect("temp directory");
+        let database = Database::open(directory.path()).expect("database");
+        let account_id = database
+            .save_account(&Account::new("jim@example.com", "Jim"))
+            .expect("account");
+        let mut message = Message::demo_messages().remove(0);
+        message.account_id = Some(account_id);
+        message.remote_uid = Some(5);
+        message.uidvalidity = Some(9);
+        message.unread = true;
+        message.starred = false;
+        database.upsert_messages(&[message.clone()]).expect("save");
+        assert_eq!(
+            database
+                .known_remote_uids(message.account_id, &message.folder)
+                .unwrap(),
+            [(9, 5)].into_iter().collect()
+        );
+        let new = database
+            .save_sync(
+                &[],
+                message.account_id,
+                &message.folder,
+                Some(9),
+                &[(5, false, true)],
+            )
+            .expect("flags");
+        assert_eq!(new, 0);
+        let stored = database
+            .list_messages(Some(account_id), &message.folder)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == message.id)
+            .expect("message");
+        assert!(!stored.unread);
+        assert!(stored.starred);
     }
 
     #[test]

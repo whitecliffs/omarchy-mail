@@ -408,13 +408,17 @@ fn sync_account_once(account: &Account, database: &Database) -> SyncReport {
             let mut last_error = None;
             let mut report = None;
             for attempt in 0..3 {
-                match imap::sync_inbox(account, &auth, 250) {
+                let known = database
+                    .known_remote_uids(account.id, "Inbox")
+                    .unwrap_or_default();
+                match imap::sync_inbox(account, &auth, 250, &known) {
                     Ok(snapshot) => {
                         let fetched = snapshot.messages.len();
                         let skipped_messages = snapshot.skipped_messages;
                         let uidvalidity = snapshot.uidvalidity;
                         let all_uids = snapshot.all_uids;
                         let messages = snapshot.messages;
+                        let flags = snapshot.flags;
                         let folders = account.id.map(|account_id| {
                             snapshot
                                 .folders
@@ -428,77 +432,86 @@ fn sync_account_once(account: &Account, database: &Database) -> SyncReport {
                                 })
                                 .collect::<Vec<_>>()
                         });
-                        report = Some(match database.upsert_messages(&messages) {
-                            Ok(new_messages) => {
-                                let newest_message = if new_messages > 0 {
-                                    messages.first().map(|message| NotificationMessage {
-                                        message_id: message.id,
-                                        account_id: message.account_id,
-                                        folder: message.folder.clone(),
-                                        sender: if message.sender_name.trim().is_empty() {
-                                            message.sender_email.clone()
-                                        } else {
-                                            message.sender_name.clone()
-                                        },
-                                        subject: message.subject.clone(),
-                                    })
-                                } else {
-                                    None
-                                };
-                                let mut cache_error = reconciliation_error.clone();
-                                if let Some(account_id) = account.id
-                                    && let Err(error) = database.reapply_pending_actions(account_id)
-                                {
-                                    append_error(&mut cache_error, error);
-                                }
-                                if let (Some(account_id), Some(uidvalidity)) =
-                                    (account.id, uidvalidity)
-                                    && let Err(error) = database.reconcile_folder(
-                                        account_id,
-                                        "Inbox",
-                                        uidvalidity,
-                                        &all_uids,
-                                    )
-                                {
-                                    append_error(&mut cache_error, error);
-                                }
-                                if let Some(folders) = folders {
-                                    if let Err(error) = database.upsert_folders(&folders) {
+                        report = Some(
+                            match database.save_sync(
+                                &messages,
+                                account.id,
+                                "Inbox",
+                                uidvalidity,
+                                &flags,
+                            ) {
+                                Ok(new_messages) => {
+                                    let newest_message = if new_messages > 0 {
+                                        messages.first().map(|message| NotificationMessage {
+                                            message_id: message.id,
+                                            account_id: message.account_id,
+                                            folder: message.folder.clone(),
+                                            sender: if message.sender_name.trim().is_empty() {
+                                                message.sender_email.clone()
+                                            } else {
+                                                message.sender_name.clone()
+                                            },
+                                            subject: message.subject.clone(),
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let mut cache_error = reconciliation_error.clone();
+                                    if let Some(account_id) = account.id
+                                        && let Err(error) =
+                                            database.reapply_pending_actions(account_id)
+                                    {
                                         append_error(&mut cache_error, error);
-                                    } else if let Some(account_id) = account.id {
-                                        let remote_names = folders
-                                            .iter()
-                                            .map(|folder| folder.remote_name.clone())
-                                            .collect::<Vec<_>>();
-                                        if let Err(error) =
-                                            database.reconcile_folders(account_id, &remote_names)
-                                        {
+                                    }
+                                    if let (Some(account_id), Some(uidvalidity)) =
+                                        (account.id, uidvalidity)
+                                        && let Err(error) = database.reconcile_folder(
+                                            account_id,
+                                            "Inbox",
+                                            uidvalidity,
+                                            &all_uids,
+                                        )
+                                    {
+                                        append_error(&mut cache_error, error);
+                                    }
+                                    if let Some(folders) = folders {
+                                        if let Err(error) = database.upsert_folders(&folders) {
                                             append_error(&mut cache_error, error);
+                                        } else if let Some(account_id) = account.id {
+                                            let remote_names = folders
+                                                .iter()
+                                                .map(|folder| folder.remote_name.clone())
+                                                .collect::<Vec<_>>();
+                                            if let Err(error) = database
+                                                .reconcile_folders(account_id, &remote_names)
+                                            {
+                                                append_error(&mut cache_error, error);
+                                            }
                                         }
                                     }
+                                    SyncReport {
+                                        account_id: account.id,
+                                        email: account.email.clone(),
+                                        fetched,
+                                        new_messages,
+                                        newest_message,
+                                        skipped_messages,
+                                        initial: false,
+                                        error: cache_error,
+                                    }
                                 }
-                                SyncReport {
+                                Err(error) => SyncReport {
                                     account_id: account.id,
                                     email: account.email.clone(),
                                     fetched,
-                                    new_messages,
-                                    newest_message,
+                                    new_messages: 0,
+                                    newest_message: None,
                                     skipped_messages,
                                     initial: false,
-                                    error: cache_error,
-                                }
-                            }
-                            Err(error) => SyncReport {
-                                account_id: account.id,
-                                email: account.email.clone(),
-                                fetched,
-                                new_messages: 0,
-                                newest_message: None,
-                                skipped_messages,
-                                initial: false,
-                                error: Some(error.to_string()),
+                                    error: Some(error.to_string()),
+                                },
                             },
-                        });
+                        );
                         break;
                     }
                     Err(error) => {
@@ -569,10 +582,20 @@ fn sync_standard_folders(
     let mut skipped_total = 0;
     let mut errors = Vec::new();
     for folder in standard {
+        let known = database
+            .known_remote_uids(Some(account_id), &folder.name)
+            .unwrap_or_default();
         let mut snapshot = None;
         let mut last_error = None;
         for attempt in 0..3 {
-            match imap::sync_folder(account, auth, &folder.remote_name, &folder.name, 100) {
+            match imap::sync_folder(
+                account,
+                auth,
+                &folder.remote_name,
+                &folder.name,
+                100,
+                &known,
+            ) {
                 Ok(result) => {
                     snapshot = Some(result);
                     break;
@@ -589,7 +612,13 @@ fn sync_standard_folders(
             Some(snapshot) => {
                 fetched_total += snapshot.messages.len();
                 skipped_total += snapshot.skipped_messages;
-                match database.upsert_messages(&snapshot.messages) {
+                match database.save_sync(
+                    &snapshot.messages,
+                    Some(account_id),
+                    &folder.name,
+                    snapshot.uidvalidity,
+                    &snapshot.flags,
+                ) {
                     Ok(new_messages) => {
                         new_total += new_messages;
                         if let Err(error) = database.reapply_pending_actions(account_id) {
@@ -670,8 +699,12 @@ pub fn spawn_folder_sync(
             Ok(auth) => {
                 let mut snapshot = None;
                 let mut last_error = None;
+                let known = database
+                    .known_remote_uids(account.id, &local_name)
+                    .unwrap_or_default();
                 for attempt in 0..3 {
-                    match imap::sync_folder(&account, &auth, &remote_name, &local_name, 250) {
+                    match imap::sync_folder(&account, &auth, &remote_name, &local_name, 250, &known)
+                    {
                         Ok(result) => {
                             snapshot = Some(result);
                             break;
@@ -688,7 +721,13 @@ pub fn spawn_folder_sync(
                     Some(snapshot) => {
                         let fetched = snapshot.messages.len();
                         let skipped_messages = snapshot.skipped_messages;
-                        match database.upsert_messages(&snapshot.messages) {
+                        match database.save_sync(
+                            &snapshot.messages,
+                            account.id,
+                            &local_name,
+                            snapshot.uidvalidity,
+                            &snapshot.flags,
+                        ) {
                             Ok(new_messages) => {
                                 let mut error = snapshot
                                     .uidvalidity
