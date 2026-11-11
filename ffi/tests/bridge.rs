@@ -54,6 +54,41 @@ fn bridge_round_trips_mail_planner_and_settings() {
         20
     );
 
+    // Drafts round-trip (including formatted text) and can be deleted.
+    let draft = ok(
+        json!({"command": "drafts.save", "to": "ann@example.com", "cc": "bob@example.com",
+                          "subject": "Plan", "body": "Hi", "body_html": "<p><b>Hi</b></p>"}),
+    )
+    .as_i64()
+    .unwrap();
+    ok(
+        json!({"command": "drafts.save", "id": draft, "to": "ann@example.com", "subject": "Plan v2", "body": "Hi"}),
+    );
+    let saved = ok(json!({"command": "message.get", "id": draft}));
+    assert_eq!(saved["subject"], "Plan v2");
+    assert_eq!(saved["recipients"], "ann@example.com");
+    assert_eq!(
+        ok(json!({"command": "messages.page", "folder": "Drafts"}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    ok(json!({"command": "drafts.delete", "id": draft}));
+    assert_eq!(
+        ok(json!({"command": "messages.page", "folder": "Drafts"})),
+        json!([])
+    );
+
+    // Folder changes are validated before any network access.
+    let missing = call_json(r#"{"command":"folders.create","account_id":99,"name":"x"}"#);
+    assert_eq!(missing["error"], "That account no longer exists.");
+    assert_eq!(
+        ok(json!({"command": "trash.empty"})),
+        json!({"emptied": 0, "errors": []})
+    );
+    ok(json!({"command": "outbox.discard", "id": 12345}));
+
     let error = call_json(r#"{"command":"nope"}"#);
     assert_eq!(error["error"], "unknown command nope");
     assert!(

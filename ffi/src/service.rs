@@ -661,6 +661,172 @@ pub fn call(request: Value) -> Result<Value> {
             }
             Ok(json!({"fetched": fetched, "errors": errors}))
         }
+        "folders.create" | "folders.rename" | "folders.delete" => {
+            // The server changes first; the local cache follows only on success.
+            let database = database()?;
+            let account = account(&database, arg_i64(&request, "account_id")?)?;
+            let account_id = account.id.unwrap_or_default();
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let clean_name = |name: &str| -> Result<String> {
+                let name = name.trim();
+                if name.is_empty()
+                    || name.contains(['/', '\\', '"', '\r', '\n', '*', '%'])
+                    || name.chars().count() > 100
+                {
+                    return Err("Use a folder name without / \\ \" * or %.".into());
+                }
+                Ok(name.to_string())
+            };
+            let existing = |remote: &str| -> Result<omarchy_mail_core::models::MailFolder> {
+                let folder = folders
+                    .iter()
+                    .find(|f| f.account_id == account_id && f.remote_name == remote)
+                    .cloned()
+                    .ok_or("That folder no longer exists.")?;
+                if folder.kind != "custom" {
+                    return Err("Standard folders such as Inbox, Sent and Trash can’t be renamed or deleted.".into());
+                }
+                Ok(folder)
+            };
+            // Validate before touching the network.
+            let plan = match command.as_str() {
+                "folders.create" => {
+                    let name = clean_name(arg_str(&request, "name")?)?;
+                    if folders
+                        .iter()
+                        .any(|f| f.account_id == account_id && f.name.eq_ignore_ascii_case(&name))
+                    {
+                        return Err("A folder with that name already exists.".into());
+                    }
+                    (None, Some(name))
+                }
+                "folders.rename" => (
+                    Some(existing(arg_str(&request, "remote_name")?)?),
+                    Some(clean_name(arg_str(&request, "name")?)?),
+                ),
+                _ => (Some(existing(arg_str(&request, "remote_name")?)?), None),
+            };
+            let auth = mail::credentials::load_auth_material(
+                &account.email,
+                "imap",
+                &account.incoming.auth,
+            )
+            .map_err(|error| {
+                mail::credentials::friendly_load_error("IMAP", &account.incoming.auth, &error)
+            })?;
+            match plan {
+                (None, Some(name)) => {
+                    mail::imap::create_folder(&account, &auth, &name).map_err(|e| e.to_string())?;
+                    database
+                        .create_folder(&omarchy_mail_core::models::MailFolder {
+                            account_id,
+                            name: name.clone(),
+                            remote_name: name,
+                            kind: "custom".into(),
+                            unread_count: 0,
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+                (Some(folder), Some(name)) => {
+                    let remote = folder
+                        .remote_name
+                        .rsplit_once('/')
+                        .map(|(parent, _)| format!("{parent}/{name}"))
+                        .unwrap_or_else(|| name.clone());
+                    mail::imap::rename_folder(&account, &auth, &folder.remote_name, &remote)
+                        .map_err(|e| e.to_string())?;
+                    database
+                        .rename_folder(account_id, &folder.remote_name, &name, &remote)
+                        .map_err(|e| e.to_string())?;
+                }
+                (Some(folder), None) => {
+                    mail::imap::delete_folder(&account, &auth, &folder.remote_name)
+                        .map_err(|e| e.to_string())?;
+                    database
+                        .delete_folder(account_id, &folder.remote_name, &folder.name)
+                        .map_err(|e| e.to_string())?;
+                }
+                (None, None) => {}
+            }
+            Ok(json!(true))
+        }
+        "trash.empty" => {
+            // Permanently deletes Trash on the server, after finishing queued moves.
+            let database = database()?;
+            let only = request.get("account_id").and_then(Value::as_i64);
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let (mut emptied, mut errors) = (0, Vec::new());
+            for account in database.load_accounts().map_err(|e| e.to_string())? {
+                let Some(account_id) = account.id.filter(|_| account.enabled) else {
+                    continue;
+                };
+                if only.is_some_and(|id| id != account_id) {
+                    continue;
+                }
+                let result: Result<()> = (|| {
+                    let auth = mail::credentials::load_auth_material(
+                        &account.email,
+                        "imap",
+                        &account.incoming.auth,
+                    )
+                    .map_err(|error| {
+                        mail::credentials::friendly_load_error(
+                            "IMAP",
+                            &account.incoming.auth,
+                            &error,
+                        )
+                    })?;
+                    let actions = database
+                        .pending_actions(account_id)
+                        .map_err(|e| e.to_string())?;
+                    if !actions.is_empty() {
+                        let applied =
+                            mail::imap::reconcile_actions(&account, &auth, &actions, &folders)
+                                .map_err(|e| format!("Couldn’t finish queued changes: {e}"))?;
+                        if applied.len() != actions.len() {
+                            return Err(
+                                "Some queued changes could not be finished; try again when online."
+                                    .into(),
+                            );
+                        }
+                        for id in applied {
+                            database
+                                .delete_pending_action(id)
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    let trash = folders
+                        .iter()
+                        .find(|f| {
+                            f.account_id == account_id
+                                && (f.kind.eq_ignore_ascii_case("trash")
+                                    || f.name.eq_ignore_ascii_case("Trash"))
+                        })
+                        .map(|f| f.remote_name.clone())
+                        .unwrap_or_else(|| "Trash".into());
+                    mail::imap::empty_trash(&account, &auth, &trash)
+                        .map_err(|e| format!("Couldn’t empty Trash: {e}"))?;
+                    database
+                        .delete_messages_in_folder(account_id, "Trash")
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => emptied += 1,
+                    Err(error) => errors.push(format!("{}: {error}", account.email)),
+                }
+            }
+            Ok(json!({"emptied": emptied, "errors": errors}))
+        }
+        "outbox.discard" => {
+            let database = database()?;
+            if let Some(send) =
+                mail::sync::cancel_pending_send(&database, arg_i64(&request, "id")?)?
+            {
+                mail::outbox::remove_staged_files(&send);
+            }
+            Ok(json!(true))
+        }
         "search.server" => {
             let database = database()?;
             let query = arg_str(&request, "query")?;
@@ -776,6 +942,49 @@ pub fn call(request: Value) -> Result<Value> {
                 }
                 None => Ok(Value::Null),
             }
+        }
+        "drafts.save" => {
+            // Recipients use the same "To\nCc: …\nBcc: …" summary as the Linux app.
+            let database = database()?;
+            let mut recipients = request
+                .get("to")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            for (label, field) in [("Cc", "cc"), ("Bcc", "bcc")] {
+                if let Some(value) = request
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    recipients.push_str(&format!("\n{label}: {value}"));
+                }
+            }
+            let account_id = request.get("account_id").and_then(Value::as_i64);
+            let subject = request.get("subject").and_then(Value::as_str).unwrap_or("");
+            let body = request.get("body").and_then(Value::as_str).unwrap_or("");
+            let html = request.get("body_html").and_then(Value::as_str);
+            let id = match request.get("id").and_then(Value::as_i64) {
+                Some(id) => database.update_draft_with_html(
+                    id,
+                    account_id,
+                    &recipients,
+                    subject,
+                    body,
+                    html,
+                ),
+                None => database.save_draft_with_html(account_id, &recipients, subject, body, html),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(json!(id))
+        }
+        "drafts.delete" => {
+            let id = arg_i64(&request, "id")?;
+            database()?.delete_message(id).map_err(|e| e.to_string())?;
+            mail::outbox::remove_draft_files(id);
+            Ok(json!(true))
         }
         "outbox.list" => {
             let sends = database()?.pending_sends(None).map_err(|e| e.to_string())?;

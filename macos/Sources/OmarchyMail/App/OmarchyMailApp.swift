@@ -14,7 +14,10 @@ struct OmarchyMailApp: App {
                 .environment(model)
                 .frame(minWidth: 960, minHeight: 600)
         }
-        .commands { MailCommands(model: model) }
+        .commands {
+            MailCommands(model: model)
+            TextFormattingCommands()
+        }
 
         WindowGroup("New Message", id: "compose", for: ComposeRequest.self) { $request in
             ComposeView(request: request ?? .new)

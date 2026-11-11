@@ -143,7 +143,7 @@ final class AppModel {
         }
     }
 
-    private func preferencesObject() async -> [String: Any] {
+    func preferencesObject() async -> [String: Any] {
         let text = Core.request("preferences.get")
         guard let data = try? await Task.detached(operation: { try Core.callRaw(text) }).value,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
@@ -366,6 +366,42 @@ final class AppModel {
         await reload()
     }
 
+    // MARK: - Folders
+
+    /// Creates, renames or deletes a custom folder on the server, then refreshes.
+    func folderOperation(_ command: String, accountId: Int64, remoteName: String? = nil, name: String? = nil) async {
+        syncing = true
+        status = "Updating folders on the server…"
+        var arguments: [String: Any] = ["account_id": accountId]
+        if let remoteName { arguments["remote_name"] = remoteName }
+        if let name { arguments["name"] = name }
+        do {
+            try await Core.run(command, arguments)
+            status = command == "folders.create" ? "Folder created" : command == "folders.rename" ? "Folder renamed" : "Folder deleted"
+            if command == "folders.delete" || command == "folders.rename", scope.accountId == accountId { select(.account(accountId, "Inbox")) }
+        } catch {
+            status = error.localizedDescription
+        }
+        syncing = false
+        folders = (try? await Core.call([MailFolder].self, "folders.list")) ?? folders
+    }
+
+    /// Permanently empties Trash on the server for one account or all of them.
+    func emptyTrash(accountId: Int64?) async {
+        syncing = true
+        status = "Emptying Trash…"
+        var arguments: [String: Any] = [:]
+        if let accountId { arguments["account_id"] = accountId }
+        do {
+            let result = try await Core.call(TrashResult.self, "trash.empty", arguments)
+            status = result.errors.isEmpty ? "Trash emptied" : result.errors.joined(separator: " · ")
+        } catch {
+            status = error.localizedDescription
+        }
+        syncing = false
+        await reload()
+    }
+
     // MARK: - Sending
 
     /// Queues a message. With an undo window it waits that long (Undo can pull
@@ -470,6 +506,11 @@ final class AppModel {
     }
 }
 
+struct TrashResult: Decodable, Sendable {
+    let emptied: Int
+    let errors: [String]
+}
+
 struct CheckResult: Decodable, Sendable {
     struct Report: Decodable, Sendable {
         let email: String
@@ -548,9 +589,12 @@ struct OutgoingMessage: Sendable {
     var subject: String
     var body: String
     var attachments: [String]
+    var bodyHtml: String? = nil
 
     var arguments: [String: Any] {
-        ["account_id": accountId, "to": to, "cc": cc, "bcc": bcc, "subject": subject,
-         "body": body, "attachments": attachments]
+        var arguments: [String: Any] = ["account_id": accountId, "to": to, "cc": cc, "bcc": bcc, "subject": subject,
+                                        "body": body, "attachments": attachments]
+        if let bodyHtml { arguments["body_html"] = bodyHtml }
+        return arguments
     }
 }

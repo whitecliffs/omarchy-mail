@@ -1,8 +1,19 @@
 import SwiftUI
 
+/// A pending folder prompt in the sidebar.
+struct FolderPrompt: Identifiable {
+    enum Kind { case create, rename, delete, emptyTrash }
+    let id = UUID()
+    let kind: Kind
+    let accountId: Int64?
+    let folder: MailFolder?
+}
+
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
+    @State private var prompt: FolderPrompt?
+    @State private var folderName = ""
 
     private static let icons = [
         "Inbox": "tray", "Starred": "star", "Sent": "paperplane", "Drafts": "doc",
@@ -17,6 +28,11 @@ struct SidebarView: View {
                 ForEach(AppModel.unifiedFolders, id: \.self) { folder in
                     row(folder, count: count(for: folder))
                         .tag(Scope.unified(folder))
+                        .contextMenu {
+                            if folder == "Trash" {
+                                Button("Empty Trash in All Accounts…") { ask(.emptyTrash, nil, nil) }
+                            }
+                        }
                 }
             }
             Section("Planner") {
@@ -38,6 +54,17 @@ struct SidebarView: View {
                         ForEach(folders(for: id), id: \.remoteName) { folder in
                             row(folder.name, count: folder.unreadCount, icon: Self.icons[folder.name] ?? "folder")
                                 .tag(Scope.account(id, folder.name))
+                                .contextMenu {
+                                    Button("New Folder…") { ask(.create, id, nil) }
+                                    if folder.kind == "custom" {
+                                        Button("Rename “\(folder.name)”…") { ask(.rename, id, folder) }
+                                        Button("Delete “\(folder.name)”…", role: .destructive) { ask(.delete, id, folder) }
+                                    }
+                                    if folder.kind == "trash" || folder.name == "Trash" {
+                                        Divider()
+                                        Button("Empty Trash…", role: .destructive) { ask(.emptyTrash, id, folder) }
+                                    }
+                                }
                         }
                     } header: {
                         // The whole name toggles the account, not just the small arrow.
@@ -62,6 +89,48 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .alert(promptTitle, isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } }), presenting: prompt) { prompt in
+            switch prompt.kind {
+            case .create, .rename:
+                TextField("Folder name", text: $folderName)
+                Button(prompt.kind == .create ? "Create" : "Rename") {
+                    let name = folderName
+                    Task {
+                        await model.folderOperation(prompt.kind == .create ? "folders.create" : "folders.rename",
+                                                    accountId: prompt.accountId ?? 0, remoteName: prompt.folder?.remoteName, name: name)
+                    }
+                }
+            case .delete:
+                Button("Delete Folder", role: .destructive) {
+                    Task { await model.folderOperation("folders.delete", accountId: prompt.accountId ?? 0, remoteName: prompt.folder?.remoteName) }
+                }
+            case .emptyTrash:
+                Button("Empty Trash", role: .destructive) { Task { await model.emptyTrash(accountId: prompt.accountId) } }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { prompt in
+            switch prompt.kind {
+            case .create: Text("The folder is created on the mail server.")
+            case .rename: Text("The folder is renamed on the mail server.")
+            case .delete: Text("The folder and the messages in it are deleted from the mail server. This can’t be undone.")
+            case .emptyTrash: Text("Messages in Trash are permanently deleted from the mail server. This can’t be undone.")
+            }
+        }
+    }
+
+    private var promptTitle: String {
+        switch prompt?.kind {
+        case .create: "New Folder"
+        case .rename: "Rename Folder"
+        case .delete: "Delete “\(prompt?.folder?.name ?? "")”?"
+        case .emptyTrash: prompt?.accountId == nil ? "Empty Trash in all accounts?" : "Empty Trash?"
+        case nil: ""
+        }
+    }
+
+    private func ask(_ kind: FolderPrompt.Kind, _ accountId: Int64?, _ folder: MailFolder?) {
+        folderName = kind == .rename ? folder?.name ?? "" : ""
+        prompt = FolderPrompt(kind: kind, accountId: accountId, folder: folder)
     }
 
     private func count(for folder: String) -> Int {

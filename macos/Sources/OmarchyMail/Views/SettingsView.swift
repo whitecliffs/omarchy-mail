@@ -84,6 +84,7 @@ struct AccountsSettings: View {
     @Environment(AppModel.self) private var model
     @State private var editing: AccountDraft?
     @State private var confirmRemove: Account?
+    @State private var signatureFor: Account?
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -96,6 +97,7 @@ struct AccountsSettings: View {
                             Text("\(account.email) · \(account.incoming.hostname)").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
+                        Button("Signature…") { signatureFor = account }
                         Button("Edit") { editing = AccountDraft(account: account) }
                         Button("Remove", role: .destructive) { confirmRemove = account }
                     }
@@ -108,6 +110,7 @@ struct AccountsSettings: View {
         }
         .padding()
         .sheet(item: $editing) { draft in AccountEditor(draft: draft) }
+        .sheet(item: $signatureFor) { account in SignatureEditor(account: account) }
         .confirmationDialog("Remove \(confirmRemove?.email ?? "")?", isPresented: Binding(
             get: { confirmRemove != nil }, set: { if !$0 { confirmRemove = nil } })) {
             Button("Remove Account", role: .destructive) {
@@ -121,6 +124,42 @@ struct AccountsSettings: View {
         } message: {
             Text("Cached mail for this account is removed from this Mac. Nothing is deleted on the server.")
         }
+    }
+}
+
+/// Edits one account's signature (shared with the Linux app via preferences).
+struct SignatureEditor: View {
+    @Environment(PreferencesStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let account: Account
+    @State private var text = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Signature for \(account.email)").font(.headline)
+            Text("Inserted with the Signature button in new messages. Leave empty to use “-- \(account.label)”.")
+                .font(.callout).foregroundStyle(.secondary)
+            TextEditor(text: $text)
+                .font(.body)
+                .frame(minHeight: 140)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    var signatures = store.raw["signatures"] as? [String: String] ?? [:]
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    signatures[account.email] = trimmed.isEmpty ? nil : text
+                    store.raw["signatures"] = signatures
+                    Task { await store.save() }
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .onAppear { text = (store.raw["signatures"] as? [String: String])?[account.email] ?? "" }
     }
 }
 

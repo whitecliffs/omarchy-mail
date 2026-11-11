@@ -103,11 +103,16 @@ struct ReaderView: View {
             Text(error).foregroundStyle(.red)
         } else if let html {
             if hasRemoteImages, !remoteImages {
-                Button("Load remote images") {
-                    remoteImages = true
-                    Task { await loadHTML() }
+                HStack(spacing: 10) {
+                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(.secondary)
+                    Text("Remote images are blocked to protect your privacy.").foregroundStyle(.secondary)
+                    Button("Load Images") {
+                        remoteImages = true
+                        Task { await loadHTML() }
+                    }
+                    Button("Always Load from \(summary.senderEmail)") { Task { await trustSender() } }
                 }
-                .buttonStyle(.link)
+                .font(.callout)
             }
             HTMLView(html: html, height: $htmlHeight)
                 .frame(height: htmlHeight)
@@ -173,7 +178,14 @@ struct ReaderView: View {
         } catch {
             self.error = error.localizedDescription
         }
-        if detail?.bodyHtml != nil { await loadHTML() }
+        if detail?.bodyHtml != nil {
+            // Remote images load only if blocking is off or this sender is trusted.
+            let prefs = await model.preferencesObject()
+            let trusted = (prefs["allowed_remote_image_senders"] as? [String] ?? []).map { $0.lowercased() }
+            remoteImages = !(prefs["block_remote_images"] as? Bool ?? true)
+                || trusted.contains(summary.senderEmail.lowercased())
+            await loadHTML()
+        }
         await loadInvitation()
         // Mark read after a short look, like the Linux reader.
         if summary.unread {
@@ -188,6 +200,20 @@ struct ReaderView: View {
                                             ["id": summary.id, "allow_remote": remoteImages, "foreground": foreground])
         html = prepared?.html
         hasRemoteImages = prepared?.hasRemoteImages ?? false
+    }
+
+    /// Remembers the sender in the shared trusted list (also used on Linux).
+    private func trustSender() async {
+        let sender = summary.senderEmail.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !sender.isEmpty else { return }
+        var prefs = await model.preferencesObject()
+        var trusted = prefs["allowed_remote_image_senders"] as? [String] ?? []
+        if !trusted.map({ $0.lowercased() }).contains(sender) { trusted.append(sender) }
+        prefs["allowed_remote_image_senders"] = trusted.sorted()
+        try? await Core.run("preferences.set", ["preferences": prefs])
+        remoteImages = true
+        await loadHTML()
+        model.status = "Images from \(sender) will always load"
     }
 
     private func loadInvitation() async {

@@ -8,6 +8,7 @@ struct ComposePrefill: Codable, Hashable, Sendable {
     var bcc = ""
     var subject = ""
     var body = ""
+    var bodyHtml: String?
     var attachments: [String] = []
 }
 
@@ -22,7 +23,7 @@ enum ComposeRequest: Codable, Hashable, Sendable {
     static func restore(_ send: PendingSend) -> ComposeRequest {
         .prefill(ComposePrefill(accountId: send.accountId, to: send.to, cc: send.cc.joined(separator: ", "),
                                 bcc: send.bcc.joined(separator: ", "), subject: send.subject, body: send.body,
-                                attachments: send.attachments.map(\.path)))
+                                bodyHtml: send.bodyHtml, attachments: send.attachments.map(\.path)))
     }
 }
 
@@ -48,6 +49,10 @@ struct ComposeView: View {
     @State private var customTime = Date().addingTimeInterval(3600)
     @State private var loaded = false
     @State private var autosave: Task<Void, Never>?
+    @State private var rich = false
+    @State private var editor = RichTextController()
+    @State private var linking = false
+    @State private var linkAddress = "https://"
     @FocusState private var focus: Field?
 
     enum Field: Hashable { case to, cc, bcc, subject, body }
@@ -70,12 +75,18 @@ struct ComposeView: View {
             .formStyle(.grouped)
             .frame(maxHeight: showCc ? 250 : 170)
 
+            formatBar
             Divider()
-            TextEditor(text: $messageBody)
-                .font(.body)
-                .focused($focus, equals: .body)
-                .padding(.horizontal, 12)
-                .scrollContentBackground(.hidden)
+            if rich {
+                RichTextEditor(controller: editor) { scheduleAutosave() }
+                    .padding(.horizontal, 4)
+            } else {
+                TextEditor(text: $messageBody)
+                    .font(.body)
+                    .focused($focus, equals: .body)
+                    .padding(.horizontal, 12)
+                    .scrollContentBackground(.hidden)
+            }
 
             if !attachments.isEmpty {
                 ScrollView(.horizontal) {
@@ -119,6 +130,21 @@ struct ComposeView: View {
             .padding(12)
         }
         .frame(minWidth: 620, minHeight: 480)
+        .onChange(of: rich) { _, nowRich in
+            if nowRich {
+                editor.pending = .plain(messageBody)
+            } else {
+                messageBody = editor.plainText
+            }
+            scheduleAutosave()
+        }
+        .alert("Add Link", isPresented: $linking) {
+            TextField("https://", text: $linkAddress)
+            Button("Add") { if !editor.link(linkAddress) { error = "Links must start with https://, http:// or mailto:" } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Links the selected text, or inserts the address if nothing is selected.")
+        }
         .navigationTitle(subject.isEmpty ? "New Message" : subject)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { attachments += urls.map(\.path) }
@@ -149,6 +175,43 @@ struct ComposeView: View {
         .onChange(of: [to, cc, bcc, subject, messageBody]) { scheduleAutosave() }
     }
 
+    private var formatBar: some View {
+        HStack(spacing: 6) {
+            Toggle("Rich Text", isOn: $rich)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help("Send with formatting (a plain-text copy is always included)")
+            if rich {
+                Divider().frame(height: 16)
+                Button { editor.toggle(.boldFontMask) } label: { Image(systemName: "bold") }.help("Bold (⌘B)")
+                Button { editor.toggle(.italicFontMask) } label: { Image(systemName: "italic") }.help("Italic (⌘I)")
+                Button { editor.toggleUnderline() } label: { Image(systemName: "underline") }.help("Underline (⌘U)")
+                Button { linking = true } label: { Image(systemName: "link") }.help("Add a link")
+                Button { editor.toggleBullets() } label: { Image(systemName: "list.bullet") }.help("Bulleted lines")
+            }
+            Spacer()
+            Button("Signature") { Task { await insertSignature() } }
+                .help("Insert this account’s signature")
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+
+    private func insertSignature() async {
+        guard let account = model.accounts.first(where: { $0.id == accountId }) else { return }
+        let prefs = await model.preferencesObject()
+        let saved = (prefs["signatures"] as? [String: String])?[account.email]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let signature = saved.isEmpty ? "-- \n\(account.label)" : saved
+        let current = rich ? editor.plainText : messageBody
+        guard !current.contains(signature) else { error = "That signature is already in the message."; return }
+        let addition = (current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n") + signature
+        if rich { editor.append(addition) } else { messageBody += addition }
+    }
+
+    private var currentBody: String { rich ? editor.plainText : messageBody }
+    private var currentHTML: String? { rich ? editor.html : nil }
+
     // MARK: - Setup
 
     private func prepare() async {
@@ -161,6 +224,10 @@ struct ComposeView: View {
             accountId = prefill.accountId ?? accountId
             (to, cc, bcc, subject, messageBody, attachments) =
                 (prefill.to, prefill.cc, prefill.bcc, prefill.subject, prefill.body, prefill.attachments)
+            if let html = prefill.bodyHtml {
+                editor.pending = .html(html)
+                rich = true
+            }
             showCc = !cc.isEmpty || !bcc.isEmpty
         case .reply(let id, let all):
             guard let message = try? await Core.call(MessageDetail.self, "message.get", ["id": id]) else { return }
@@ -199,6 +266,10 @@ struct ComposeView: View {
             showCc = !cc.isEmpty || !bcc.isEmpty
             subject = message.subject
             messageBody = message.body
+            if let html = message.bodyHtml {
+                editor.pending = .html(html)
+                rich = true
+            }
             attachments = message.attachments.filter { FileManager.default.fileExists(atPath: $0.cachePath) }.map(\.cachePath)
         }
     }
@@ -216,8 +287,9 @@ struct ComposeView: View {
     }
 
     private func saveDraft(quietly: Bool = false) async {
-        guard !(to + cc + bcc + subject + messageBody).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        var arguments: [String: Any] = ["to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": messageBody]
+        guard !(to + cc + bcc + subject + currentBody).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        var arguments: [String: Any] = ["to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": currentBody]
+        if let html = currentHTML { arguments["body_html"] = html }
         if let accountId { arguments["account_id"] = accountId }
         if let draftId { arguments["id"] = draftId }
         do {
@@ -239,8 +311,9 @@ struct ComposeView: View {
         guard let accountId else { error = "Add an account before sending."; return }
         guard !to.trimmingCharacters(in: .whitespaces).isEmpty else { error = "Add at least one recipient."; return }
         autosave?.cancel()
-        let message = OutgoingMessage(accountId: accountId, to: to, cc: cc, bcc: bcc, subject: subject,
-                                      body: messageBody, attachments: attachments)
+        var message = OutgoingMessage(accountId: accountId, to: to, cc: cc, bcc: bcc, subject: subject,
+                                      body: currentBody, attachments: attachments)
+        message.bodyHtml = currentHTML
         let draft = draftId
         dismiss()
         do {

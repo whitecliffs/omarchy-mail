@@ -14,7 +14,10 @@ struct MainView: View {
             MessageListView()
                 .navigationSplitViewColumnWidth(min: 300, ideal: 380, max: 560)
         } detail: {
-            if let message = model.selectedMessage {
+            if let message = model.selectedMessage, message.folder == "Outbox" {
+                OutboxReader(summary: message)
+                    .id(message.id)
+            } else if let message = model.selectedMessage {
                 ReaderView(summary: message)
                     .id(message.id)
             } else if model.accounts.isEmpty {

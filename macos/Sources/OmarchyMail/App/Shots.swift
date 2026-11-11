@@ -31,9 +31,21 @@ enum Shots {
         openWindow(id: "planner", value: PlannerTab.calendar)
         await pause(2)
         capture("3-planner", titled: "Planner", into: directory)
-        openWindow(id: "compose", value: ComposeRequest.new)
+        openWindow(id: "compose", value: ComposeRequest.prefill(ComposePrefill(
+            accountId: model.accounts.first?.id, to: "ann@example.com", subject: "Plans",
+            body: "Hello Ann", bodyHtml: "<p><b>Hello</b> Ann, <i>see</i> <u>this</u> <a href=\"https://example.com\">link</a></p>")))
         await pause(1.5)
-        capture("4-compose", titled: "New Message", into: directory)
+        capture("4-compose", titled: "Plans", into: directory)
+        if let account = model.accounts.first?.id {
+            let tomorrow = ISO8601DateFormatter().string(from: Date().addingTimeInterval(86_400))
+            _ = try? await Core.call(Int64.self, "send.queue", ["account_id": account, "to": "bob@example.com",
+                "subject": "Scheduled note", "body": "See you tomorrow.", "send_at": tomorrow])
+            model.select(.unified("Outbox"))
+            await pause(1)
+            if let first = model.messages.first { model.selection = [first.id] }
+            await pause(1.5)
+            capture("6-outbox", titled: "Outbox", into: directory)
+        }
         openSettings()
         await pause(1.5)
         capture("5-settings", titled: "General", into: directory)

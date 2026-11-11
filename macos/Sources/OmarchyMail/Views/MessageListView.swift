@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MessageListView: View {
     @Environment(AppModel.self) private var model
+    @State private var confirmEmptyTrash = false
 
     var body: some View {
         @Bindable var model = model
@@ -47,14 +48,25 @@ struct MessageListView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            Picker("Show", selection: $model.filter) {
-                ForEach(ListFilter.allCases) { Text($0.rawValue).tag($0) }
+            HStack {
+                Picker("Show", selection: $model.filter) {
+                    ForEach(ListFilter.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                if model.scope.folder == "Trash" && !model.messages.isEmpty {
+                    Button("Empty Trash…", role: .destructive) { confirmEmptyTrash = true }
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(.bar)
+        }
+        .confirmationDialog(model.scope.accountId == nil ? "Empty Trash in all accounts?" : "Empty Trash?",
+                            isPresented: $confirmEmptyTrash) {
+            Button("Empty Trash", role: .destructive) { Task { await model.emptyTrash(accountId: model.scope.accountId) } }
+        } message: {
+            Text("Messages in Trash are permanently deleted from the mail server. This can’t be undone.")
         }
         .navigationTitle(model.scope.folder)
         .onDeleteCommand { model.move(model.selection, to: "Trash") }
