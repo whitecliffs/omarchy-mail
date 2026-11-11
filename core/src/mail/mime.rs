@@ -529,6 +529,22 @@ pub fn html_node_markup(node: &HtmlNode) -> String {
 fn parse_html_nodes(input: &str, cursor: &mut usize, closing: Option<&str>) -> Vec<HtmlNode> {
     let mut nodes = Vec::new();
     while *cursor < input.len() {
+        // Comments (Outlook wraps its CSS in them) and <!DOCTYPE …> are skipped
+        // whole; reading them as tags would swallow the rest of the message.
+        if input[*cursor..].starts_with("<!--") {
+            *cursor = input[*cursor + 4..]
+                .find("-->")
+                .map(|offset| *cursor + 4 + offset + 3)
+                .unwrap_or(input.len());
+            continue;
+        }
+        if input[*cursor..].starts_with("<!") {
+            *cursor = input[*cursor..]
+                .find('>')
+                .map(|offset| *cursor + offset + 1)
+                .unwrap_or(input.len());
+            continue;
+        }
         if input.as_bytes().get(*cursor) == Some(&b'<') {
             let Some(relative_end) = input[*cursor..].find('>') else {
                 nodes.push(HtmlNode::Text(input[*cursor..].to_string()));
@@ -562,6 +578,27 @@ fn parse_html_nodes(input: &str, cursor: &mut usize, closing: Option<&str>) -> V
                     "area" | "br" | "hr" | "img" | "meta" | "source"
                 ) {
                 Vec::new()
+            } else if matches!(name.as_str(), "style" | "script" | "title" | "textarea") {
+                // Raw-text elements: their content is not HTML (CSS may hold
+                // "<!--", ">" selectors, etc.), so read up to the closing tag.
+                let lower = input[*cursor..].to_ascii_lowercase();
+                let close = format!("</{name}");
+                let content_end = lower
+                    .find(&close)
+                    .map(|offset| *cursor + offset)
+                    .unwrap_or(input.len());
+                let text = input[*cursor..content_end].to_string();
+                *cursor = input[content_end..]
+                    .find('>')
+                    .map(|offset| content_end + offset + 1)
+                    .unwrap_or(input.len());
+                if name == "style" {
+                    // Drop the legacy <!-- --> wrapper around CSS.
+                    let css = text.replace("<!--", "").replace("-->", "");
+                    vec![HtmlNode::Text(css)]
+                } else {
+                    vec![HtmlNode::Text(text)]
+                }
             } else {
                 parse_html_nodes(input, cursor, Some(&name))
             };
@@ -1315,6 +1352,40 @@ fn safe_filename(filename: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OUTLOOK: &str = "<meta><style><!--\n/* Font Definitions */\np.MsoNormal, li.MsoNormal\n\t{margin:0cm; font-family:\"Calibri\",sans-serif;}\na > b {color:#0563C1;}\n--></style>\n<div class=\"WordSection1\"><p class=\"MsoNormal\">Dear Jim, please call us.</p></div><!-- trailing comment with <b>tags</b> -->\n<p>Second paragraph</p>";
+
+    #[test]
+    fn outlook_css_in_comments_does_not_hide_the_message() {
+        let prepared = prepare_html_for_webview(OUTLOOK, &[], false, "#000000");
+        let body = &prepared[prepared.find("<body>").unwrap()..];
+        let style_end = body.find("</style>").expect("style element is closed");
+        let text_at = body
+            .find("Dear Jim, please call us.")
+            .expect("message text is kept");
+        assert!(
+            text_at > style_end,
+            "message text must not be inside <style>"
+        );
+        assert!(body.contains("Second paragraph"));
+        assert!(!body.contains("trailing comment"), "comments are dropped");
+        assert!(
+            body[..style_end].contains("a > b"),
+            "CSS is kept as raw text"
+        );
+        assert!(!body[..style_end].contains("<!--"));
+    }
+
+    #[test]
+    fn raw_text_elements_end_at_their_closing_tag_only() {
+        let html = "<style>p::before{content:\"<p>\"}</STYLE ><p>After</p><!DOCTYPE html>";
+        let mut cursor = 0;
+        let nodes = parse_html_nodes(html, &mut cursor, None);
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert!(matches!(&nodes[0], HtmlNode::Element { name, children, .. }
+            if name == "style" && matches!(children.as_slice(), [HtmlNode::Text(css)] if css.contains("<p>"))));
+        assert!(matches!(&nodes[1], HtmlNode::Element { name, .. } if name == "p"));
+    }
 
     #[test]
     fn sanitizes_scripts_and_local_urls() {
