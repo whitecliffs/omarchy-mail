@@ -46,6 +46,50 @@ pub enum IdleOutcome {
     Unsupported,
 }
 
+/// How long to wait for a server before giving up. Without this a connection
+/// that silently stalls (common on mobile networks) blocks a sync forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const IO_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn tcp_stream(account: &Account) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for address in (account.incoming.hostname.as_str(), account.incoming.port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                stream.set_write_timeout(Some(IO_TIMEOUT))?;
+                return Ok(stream);
+            }
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "server address not found")
+    }))
+}
+
+fn connect_tls(
+    account: &Account,
+    tls: &TlsConnector,
+) -> imap::error::Result<imap::Client<native_tls::TlsStream<TcpStream>>> {
+    let stream = tls
+        .connect(&account.incoming.hostname, tcp_stream(account)?)
+        .map_err(imap::error::Error::TlsHandshake)?;
+    let mut client = imap::Client::new(stream);
+    client.read_greeting()?;
+    Ok(client)
+}
+
+fn connect_starttls(
+    account: &Account,
+    tls: &TlsConnector,
+) -> imap::error::Result<imap::Client<native_tls::TlsStream<TcpStream>>> {
+    let mut client = imap::Client::new(tcp_stream(account)?);
+    client.read_greeting()?;
+    client.secure(&account.incoming.hostname, tls)
+}
+
 /// Discovers selectable mailboxes and fetches a bounded window from INBOX.
 /// This function is intended to run on a worker thread; it never touches GTK
 /// state and can therefore be retried with backoff after suspend or a lost
@@ -56,21 +100,20 @@ pub fn sync_inbox(
     limit: usize,
 ) -> Result<SyncSnapshot, ImapError> {
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             sync_client(client, account, auth, "INBOX", "Inbox", limit, true)
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             sync_client(client, account, auth, "INBOX", "Inbox", limit, true)
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()
@@ -86,21 +129,20 @@ pub fn sync_inbox(
 /// background monitor to report an error.
 pub fn test_connection(account: &Account, auth: &AuthMaterial) -> Result<(), ImapError> {
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             test_authenticated_client(client, account, auth)
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             test_authenticated_client(client, account, auth)
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()
@@ -183,21 +225,20 @@ fn mailbox_operation(
     operation: MailboxOperation,
 ) -> Result<(), ImapError> {
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             mailbox_operation_client(client, account, auth, operation)
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             mailbox_operation_client(client, account, auth, operation)
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()
@@ -262,21 +303,20 @@ pub fn sync_folder(
     limit: usize,
 ) -> Result<SyncSnapshot, ImapError> {
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     let snapshot = match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             sync_client(client, account, auth, remote_name, local_name, limit, false)?
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             sync_client(client, account, auth, remote_name, local_name, limit, false)?
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()
@@ -347,10 +387,9 @@ fn fetch_matching(
 ) -> Result<Vec<Message>, ImapError> {
     let criteria = criteria.to_string();
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             search_client(
                 client,
@@ -363,7 +402,7 @@ fn fetch_matching(
             )
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             search_client(
                 client,
@@ -376,8 +415,8 @@ fn fetch_matching(
             )
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()
@@ -449,10 +488,9 @@ pub fn fetch_message(
     expected_uidvalidity: Option<u32>,
 ) -> Result<Option<Message>, ImapError> {
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             fetch_message_client(
                 client,
@@ -465,7 +503,7 @@ pub fn fetch_message(
             )
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             fetch_message_client(
                 client,
@@ -478,8 +516,8 @@ pub fn fetch_message(
             )
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()
@@ -506,21 +544,20 @@ pub fn wait_for_inbox_change(
     timeout: Duration,
 ) -> Result<IdleOutcome, ImapError> {
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             idle_client(client, account, auth, timeout)
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             idle_client(client, account, auth, timeout)
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()
@@ -615,21 +652,20 @@ pub fn reconcile_actions(
         return Ok(Vec::new());
     }
     let tls = TlsConnector::builder().build()?;
-    let address = (account.incoming.hostname.as_str(), account.incoming.port);
     match account.incoming.security {
         SecurityMode::Tls => {
-            let client = imap::connect(address, &account.incoming.hostname, &tls)
+            let client = connect_tls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             reconcile_client(client, account, auth, actions, folders)
         }
         SecurityMode::StartTls => {
-            let client = imap::connect_starttls(address, &account.incoming.hostname, &tls)
+            let client = connect_starttls(account, &tls)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
             reconcile_client(client, account, auth, actions, folders)
         }
         SecurityMode::None => {
-            let stream = TcpStream::connect(address)
-                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
             let mut client = imap::Client::new(stream);
             client
                 .read_greeting()

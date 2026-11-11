@@ -825,7 +825,10 @@ mod tests {
 
         let notice = apply_pending_restore(&target).unwrap().unwrap();
         assert!(notice.contains("1 account"));
-        assert_eq!(fs::read(target.data.join("secrets.bin")).unwrap(), b"sealed");
+        assert_eq!(
+            fs::read(target.data.join("secrets.bin")).unwrap(),
+            b"sealed"
+        );
         assert!(!target.staging().exists());
         let restored = Database::open(&target.data).unwrap();
         assert_eq!(
