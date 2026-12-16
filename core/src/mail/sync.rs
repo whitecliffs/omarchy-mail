@@ -28,9 +28,43 @@ pub fn empty_trash(
     database: &Database,
     folders: &[MailFolder],
 ) -> Result<(), String> {
+    clear_account_folder(account, database, folders, "Trash", "trash", Some("Trash"))
+}
+
+/// Permanently deletes every message in one account's Spam mailbox on the
+/// server, then clears its local cache. Accounts without a spam mailbox are
+/// already done.
+pub fn delete_all_spam(
+    account: &Account,
+    database: &Database,
+    folders: &[MailFolder],
+) -> Result<(), String> {
+    clear_account_folder(account, database, folders, "Spam", "spam", None)
+}
+
+fn clear_account_folder(
+    account: &Account,
+    database: &Database,
+    folders: &[MailFolder],
+    local_name: &str,
+    kind: &str,
+    fallback_remote: Option<&str>,
+) -> Result<(), String> {
     let account_id = account
         .id
         .ok_or("This account has no local identity yet.")?;
+    let remote = folders
+        .iter()
+        .find(|folder| {
+            folder.account_id == account_id
+                && (folder.kind.eq_ignore_ascii_case(kind)
+                    || folder.name.eq_ignore_ascii_case(local_name))
+        })
+        .map(|folder| folder.remote_name.clone())
+        .or_else(|| fallback_remote.map(str::to_string));
+    let Some(remote) = remote else {
+        return Ok(());
+    };
     let auth = credentials::load_auth_material(&account.email, "imap", &account.incoming.auth)
         .map_err(|error| {
             credentials::friendly_load_error("IMAP", &account.incoming.auth, &error)
@@ -57,7 +91,7 @@ pub fn empty_trash(
         for id in &applied {
             let _ = database.delete_pending_action(*id);
         }
-        let leaving_trash = actions
+        let leaving_folder = actions
             .iter()
             .filter(|action| !applied.contains(&action.id))
             .any(|action| {
@@ -66,32 +100,22 @@ pub fn empty_trash(
                 matches!(action.action.as_str(), "move" | "copy")
                     && payload["source_folder"]
                         .as_str()
-                        .is_some_and(|f| f.eq_ignore_ascii_case("Trash"))
+                        .is_some_and(|f| f.eq_ignore_ascii_case(local_name))
                     && !payload["folder"]
                         .as_str()
-                        .is_some_and(|f| f.eq_ignore_ascii_case("Trash"))
+                        .is_some_and(|f| f.eq_ignore_ascii_case(local_name))
             });
-        if leaving_trash {
-            return Err(
-                "A message is still being moved out of Trash; try again when it has synced.".into(),
-            );
+        if leaving_folder {
+            return Err(format!(
+                "A message is still being moved out of {local_name}; try again when it has synced."
+            ));
         }
     }
-    let trash = folders
-        .iter()
-        .find(|folder| folder.account_id == account_id && folder.kind.eq_ignore_ascii_case("trash"))
-        .or_else(|| {
-            folders.iter().find(|folder| {
-                folder.account_id == account_id && folder.name.eq_ignore_ascii_case("Trash")
-            })
-        })
-        .map(|folder| folder.remote_name.clone())
-        .unwrap_or_else(|| "Trash".into());
-    imap::empty_trash(account, &auth, &trash)
-        .map_err(|error| format!("Couldn’t empty Trash: {error}"))?;
+    imap::empty_mailbox(account, &auth, &remote)
+        .map_err(|error| format!("Couldn’t empty {local_name}: {error}"))?;
     database
-        .delete_messages_in_folder(account_id, "Trash")
-        .map_err(|error| format!("Couldn’t clear the local Trash cache: {error}"))?;
+        .delete_messages_in_folder(account_id, local_name)
+        .map_err(|error| format!("Couldn’t clear the local {local_name} cache: {error}"))?;
     Ok(())
 }
 

@@ -166,6 +166,10 @@ fn bridge_round_trips_mail_planner_and_settings() {
         ok(json!({"command": "trash.empty"})),
         json!({"emptied": 0, "errors": []})
     );
+    assert_eq!(
+        ok(json!({"command": "spam.delete_all"})),
+        json!({"emptied": 0, "errors": []})
+    );
     ok(json!({"command": "outbox.discard", "id": 12345}));
 
     let error = call_json(r#"{"command":"nope"}"#);

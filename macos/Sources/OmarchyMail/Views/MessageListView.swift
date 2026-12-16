@@ -11,10 +11,6 @@ struct MessageListView: View {
             ForEach(model.messages) { message in
                 MessageRow(message: message)
                     .tag(message.id)
-                    .simultaneousGesture(TapGesture(count: 2).onEnded {
-                        model.selection = [message.id]
-                        openWindow(id: "message", value: message)
-                    })
                     .contextMenu { MessageMenu(ids: menuTargets(message)) }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) { model.move([message.id], to: "Trash") } label: {
@@ -86,6 +82,12 @@ struct MessageListView: View {
             model.setStarred(model.selection, starred)
             return .handled
         }
+        .background(MessageListDoubleClickHandler { row in
+            guard model.messages.indices.contains(row) else { return }
+            let message = model.messages[row]
+            model.selection = [message.id]
+            openWindow(id: "message", value: message)
+        })
     }
 
     /// Right-clicking inside a multi-selection acts on all of it.

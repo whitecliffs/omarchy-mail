@@ -138,6 +138,11 @@ struct EmptyTrashReport {
     errors: Vec<String>,
 }
 
+struct DeleteSpamReport {
+    deleted_accounts: Vec<i64>,
+    errors: Vec<String>,
+}
+
 struct SettingsSession {
     original_preferences: preferences::Preferences,
     original_account_notifications: HashMap<i64, bool>,
@@ -2616,6 +2621,20 @@ fn sidebar_action_row(
             );
         });
         button.add_controller(gesture);
+    } else if matches!(&scope, MailScope::Unified(folder) if folder.eq_ignore_ascii_case("Spam")) {
+        let state_for_menu = state.clone();
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        gesture.connect_pressed(move |gesture, _, x, y| {
+            let Some(widget) = gesture.widget() else {
+                return;
+            };
+            let Ok(button) = widget.downcast::<gtk::Button>() else {
+                return;
+            };
+            open_spam_menu(state_for_menu.clone(), &button, x, y);
+        });
+        button.add_controller(gesture);
     }
     button
 }
@@ -4093,6 +4112,108 @@ fn open_folder_menu(
     }
     popover.set_child(Some(&menu));
     popover.popup();
+}
+
+fn open_spam_menu(state: Rc<AppState>, parent: &gtk::Button, x: f64, y: f64) {
+    let popover = gtk::Popover::new();
+    popover.set_has_arrow(true);
+    popover.set_parent(parent);
+    popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    menu.set_margin_top(6);
+    menu.set_margin_bottom(6);
+    menu.set_margin_start(6);
+    menu.set_margin_end(6);
+    let delete = gtk::Button::with_label("Delete All Spam");
+    delete.set_has_frame(false);
+    delete.add_css_class("mail-danger");
+    let state_for_delete = state.clone();
+    let popover_for_delete = popover.clone();
+    delete.connect_clicked(move |_| {
+        popover_for_delete.popdown();
+        start_delete_all_spam(state_for_delete.clone());
+    });
+    menu.append(&delete);
+    popover.set_child(Some(&menu));
+    popover.popup();
+}
+
+fn start_delete_all_spam(state: Rc<AppState>) {
+    if state.demo_mode {
+        set_status(&state, "Preview messages have no server Spam folder");
+        return;
+    }
+    let accounts = state
+        .accounts
+        .borrow()
+        .iter()
+        .filter(|account| account.enabled && account.id.is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    if accounts.is_empty() {
+        set_status(&state, "No email accounts are available to clean Spam");
+        return;
+    }
+    let scope_is_spam = matches!(
+        &*state.scope.borrow(),
+        MailScope::Unified(folder) | MailScope::Account { folder, .. }
+            if folder.eq_ignore_ascii_case("Spam")
+    );
+    if scope_is_spam {
+        clear_selected_rows(&state);
+        state.selected_message.replace(None);
+        render_reader(&state, None);
+    }
+    set_status(&state, "Deleting all Spam…");
+    let database = state.database.clone();
+    let folders = state.folders.borrow().clone();
+    let (sender, receiver) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let mut deleted_accounts = Vec::new();
+        let mut errors = Vec::new();
+        for account in accounts {
+            match mail::sync::delete_all_spam(&account, &database, &folders) {
+                Ok(()) => {
+                    if let Some(account_id) = account.id {
+                        deleted_accounts.push(account_id);
+                    }
+                }
+                Err(error) => errors.push(format!("{}: {error}", account.email)),
+            }
+        }
+        let _ = sender.send_blocking(DeleteSpamReport {
+            deleted_accounts,
+            errors,
+        });
+    });
+    let state_for_result = state.clone();
+    glib::MainContext::default().spawn_local(async move {
+        match receiver.recv().await {
+            Ok(report) if report.errors.is_empty() => {
+                refresh_cached_view(&state_for_result);
+                set_status(&state_for_result, "All Spam deleted");
+            }
+            Ok(report) => {
+                if !report.deleted_accounts.is_empty() {
+                    refresh_cached_view(&state_for_result);
+                }
+                let message = if report.deleted_accounts.is_empty() {
+                    format!("Couldn’t delete all Spam: {}", report.errors.join(" · "))
+                } else {
+                    format!(
+                        "Spam deleted for {} account(s), but some accounts failed: {}",
+                        report.deleted_accounts.len(),
+                        report.errors.join(" · ")
+                    )
+                };
+                set_status(&state_for_result, &message);
+            }
+            Err(_) => set_status(
+                &state_for_result,
+                "The delete-spam worker stopped unexpectedly.",
+            ),
+        }
+    });
 }
 
 fn open_account_menu(

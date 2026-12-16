@@ -29,6 +29,9 @@ struct SidebarView: View {
                     row(folder, count: count(for: folder))
                         .tag(Scope.unified(folder))
                         .contextMenu {
+                            if folder == "Spam" {
+                                Button("Delete All Spam", role: .destructive) { Task { await model.deleteAllSpam() } }
+                            }
                             if folder == "Trash" {
                                 Button("Empty Trash in All Accounts…") { ask(.emptyTrash, nil, nil) }
                             }

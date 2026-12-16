@@ -234,10 +234,20 @@ pub fn empty_trash(
     auth: &AuthMaterial,
     remote_name: &str,
 ) -> Result<(), ImapError> {
+    empty_mailbox(account, auth, remote_name)
+}
+
+/// Permanently removes every message from a mailbox the caller has resolved
+/// from the account's folder map (for example Spam or Trash).
+pub fn empty_mailbox(
+    account: &Account,
+    auth: &AuthMaterial,
+    remote_name: &str,
+) -> Result<(), ImapError> {
     mailbox_operation(
         account,
         auth,
-        MailboxOperation::EmptyTrash(remote_name.to_string()),
+        MailboxOperation::EmptyMailbox(remote_name.to_string()),
     )
 }
 
@@ -246,7 +256,7 @@ enum MailboxOperation {
     Create(String),
     Rename(String, String),
     Delete(String),
-    EmptyTrash(String),
+    EmptyMailbox(String),
 }
 
 fn mailbox_operation(
@@ -295,7 +305,7 @@ fn mailbox_operation_client<T: Read + Write>(
         MailboxOperation::Delete(remote_name) => session
             .delete(remote_name)
             .map_err(|error| ImapError::Protocol(error.to_string())),
-        MailboxOperation::EmptyTrash(remote_name) => {
+        MailboxOperation::EmptyMailbox(remote_name) => {
             session
                 .select(remote_name)
                 .map_err(|error| ImapError::Protocol(error.to_string()))?;
@@ -2429,22 +2439,24 @@ mod tests {
 
     #[test]
     fn empties_trash_by_marking_every_message_deleted_then_expunging() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
-        let port = listener.local_addr().expect("server address").port();
-        let server = thread::spawn(move || run_fake_empty_trash_server(listener));
-        let account = account_for_test_server(port);
+        for mailbox in ["Trash", "Spam"] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
+            let port = listener.local_addr().expect("server address").port();
+            let server = thread::spawn(move || run_fake_empty_trash_server(listener));
+            let account = account_for_test_server(port);
 
-        empty_trash(
-            &account,
-            &AuthMaterial::Password("test-password".into()),
-            "Trash",
-        )
-        .expect("empty trash");
+            empty_mailbox(
+                &account,
+                &AuthMaterial::Password("test-password".into()),
+                mailbox,
+            )
+            .expect("empty mailbox");
 
-        server
-            .join()
-            .expect("fake IMAP server thread")
-            .expect("IMAP server");
+            server
+                .join()
+                .expect("fake IMAP server thread")
+                .expect("IMAP server");
+        }
     }
 
     fn account_for_test_server(port: u16) -> Account {

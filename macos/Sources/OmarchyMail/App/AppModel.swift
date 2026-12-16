@@ -445,6 +445,20 @@ final class AppModel {
         folders = (try? await Core.call([MailFolder].self, "folders.list")) ?? folders
     }
 
+    /// Permanently deletes every message in Spam on the server for all accounts.
+    func deleteAllSpam() async {
+        syncing = true
+        status = "Deleting all Spam…"
+        do {
+            let result = try await Core.call(TrashResult.self, "spam.delete_all")
+            status = result.errors.isEmpty ? "All Spam deleted" : result.errors.joined(separator: " · ")
+        } catch {
+            status = error.localizedDescription
+        }
+        syncing = false
+        await reload()
+    }
+
     /// Permanently empties Trash on the server for one account or all of them.
     func emptyTrash(accountId: Int64?) async {
         syncing = true

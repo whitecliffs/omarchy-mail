@@ -902,6 +902,22 @@ pub fn call(request: Value) -> Result<Value> {
             }
             Ok(json!({"emptied": emptied, "errors": errors}))
         }
+        "spam.delete_all" => {
+            // Permanently deletes every message in Spam across enabled accounts.
+            let database = database()?;
+            let folders = database.load_folders().map_err(|e| e.to_string())?;
+            let (mut emptied, mut errors) = (0, Vec::new());
+            for account in database.load_accounts().map_err(|e| e.to_string())? {
+                if !account.enabled {
+                    continue;
+                }
+                match mail::sync::delete_all_spam(&account, &database, &folders) {
+                    Ok(()) => emptied += 1,
+                    Err(error) => errors.push(format!("{}: {error}", account.email)),
+                }
+            }
+            Ok(json!({"emptied": emptied, "errors": errors}))
+        }
         "outbox.discard" => {
             let database = database()?;
             if let Some(send) =
