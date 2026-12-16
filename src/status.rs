@@ -14,11 +14,10 @@
 use crate::database::{Database, MessageFilter};
 use crate::models::Message;
 use adw::prelude::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::process::Command;
 
-const USAGE: &str =
-    "Usage:\n  omarchy-mail --unread [--check [--force]] [--limit N]\n  omarchy-mail --mark-read MESSAGE_ID";
+const USAGE: &str = "Usage:\n  omarchy-mail --unread [--check [--force]] [--limit N]\n  omarchy-mail --mark-read MESSAGE_ID";
 
 pub fn handle(args: &[String]) -> Option<i32> {
     let result = match args.first()?.as_str() {
@@ -132,8 +131,7 @@ fn check_inboxes(database: &Database) -> Vec<String> {
     };
     let (sender, receiver) = async_channel::unbounded();
     for account in accounts.iter().filter(|account| account.enabled) {
-        let Some(remote) = crate::mail::imap::remote_name_for(&folders, account.id, "Inbox")
-        else {
+        let Some(remote) = crate::mail::imap::remote_name_for(&folders, account.id, "Inbox") else {
             continue;
         };
         crate::mail::sync::spawn_folder_sync(
@@ -157,7 +155,12 @@ fn check_inboxes(database: &Database) -> Vec<String> {
             .find(|account| account.id == report.account_id)
             .is_none_or(|account| account.notify);
         if notifications && account_notifies && report.new_messages > 0 {
-            notify_new(database, report.account_id, &report.email, report.new_messages);
+            notify_new(
+                database,
+                report.account_id,
+                &report.email,
+                report.new_messages,
+            );
         }
     }
     errors

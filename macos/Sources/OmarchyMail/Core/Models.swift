@@ -58,6 +58,7 @@ struct MessageSummary: Codable, Sendable, Identifiable, Hashable {
     let receivedAt: String
     var unread: Bool
     var starred: Bool
+    var answered: Bool = false
     let hasAttachments: Bool
     let attachments: [AttachmentInfo]
     let listUnsubscribe: String?

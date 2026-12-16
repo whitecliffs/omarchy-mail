@@ -32,7 +32,7 @@ enum ListFilter: String, CaseIterable, Identifiable, Sendable {
 @Observable
 final class AppModel {
     static let pageSize = 100
-    static let unifiedFolders = ["Inbox", "Starred", "Sent", "Drafts", "Outbox", "Snoozed", "Archive", "Trash"]
+    static let unifiedFolders = ["Inbox", "Starred", "Sent", "Drafts", "Outbox", "Snoozed", "Archive", "Spam", "Trash"]
 
     var accounts: [Account] = []
     var folders: [MailFolder] = []
@@ -57,6 +57,7 @@ final class AppModel {
     var syncing = false
     var lastChecked: Date?
     var collapsedAccounts: Set<String> = []
+    var allowedRemoteImageIds: Set<Int64> = []
     private var statusGeneration = 0
 
     struct PendingUndo: Equatable {
@@ -148,6 +149,14 @@ final class AppModel {
         guard let data = try? await Task.detached(operation: { try Core.callRaw(text) }).value,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         return object
+    }
+
+    func remoteImagesAllowed(for messageId: Int64, senderEmail: String) async -> Bool {
+        if allowedRemoteImageIds.contains(messageId) { return true }
+        let prefs = await preferencesObject()
+        if !(prefs["block_remote_images"] as? Bool ?? true) { return true }
+        let trusted = (prefs["allowed_remote_image_senders"] as? [String] ?? []).map { $0.lowercased() }
+        return trusted.contains(senderEmail.trimmingCharacters(in: .whitespaces).lowercased())
     }
 
     private func loadCollapsed() async {
@@ -264,7 +273,7 @@ final class AppModel {
     }
 
     func refreshCounts() async {
-        for folder in ["Inbox"] {
+        for folder in ["Inbox", "Spam"] {
             unifiedUnread[folder] = (try? await Core.call(Int.self, "unread.count", ["folder": folder])) ?? 0
         }
         outboxCount = ((try? await Core.call([PendingSend].self, "outbox.list")) ?? []).count
@@ -369,6 +378,46 @@ final class AppModel {
         }
     }
 
+    func printSelectedMessage() async {
+        guard let message = selectedMessage else { return }
+        await printMessage(id: message.id)
+    }
+
+    func printMessage(id: Int64) async {
+        let summary = messages.first { $0.id == id }
+        let isOutbox = summary?.folder == "Outbox"
+        var senderEmail = summary?.senderEmail ?? ""
+        var receivedAt = summary?.receivedAt ?? ""
+        if summary == nil,
+           let detail = try? await Core.call(MessageDetail.self, "message.get", ["id": id]) {
+            senderEmail = detail.senderEmail
+            receivedAt = detail.receivedAt
+        }
+        let allowRemote = isOutbox ? true : await remoteImagesAllowed(for: id, senderEmail: senderEmail)
+        let dateText = receivedAt.isEmpty ? "" : Formatting.fullDate(receivedAt)
+        status = "Preparing to print…"
+        do {
+            let doc = try await Core.call(PrintDocument.self, "message.print_html", [
+                "id": id,
+                "outbox": isOutbox,
+                "allow_remote": allowRemote,
+                "date_text": dateText,
+            ])
+            MessagePrinter.print(html: doc.html, jobTitle: doc.jobTitle) { [weak self] success, error in
+                guard let self else { return }
+                if let error {
+                    self.status = "Couldn’t print: \(error)"
+                } else if success {
+                    self.status = "Print complete"
+                } else {
+                    self.status = ""
+                }
+            }
+        } catch {
+            status = "Couldn’t prepare message for printing: \(error.localizedDescription)"
+        }
+    }
+
     private func wakeSnoozed() async {
         guard let woke = try? await Core.call([WokenMessage].self, "snooze.wake"), !woke.isEmpty else { return }
         status = "\(woke.count) snoozed message(s) are back"
@@ -438,6 +487,7 @@ final class AppModel {
             status = "Message waiting in Outbox: \(error)"
         } else if (report?.sent ?? 0) > 0 {
             status = "Message sent"
+            await reload()
         }
         await refreshCounts()
     }
@@ -543,6 +593,11 @@ struct TrashResult: Decodable, Sendable {
     let errors: [String]
 }
 
+struct PrintDocument: Decodable, Sendable {
+    let html: String
+    let jobTitle: String
+}
+
 struct CheckResult: Decodable, Sendable {
     struct Report: Decodable, Sendable {
         let email: String
@@ -598,6 +653,9 @@ struct PendingSend: Codable, Sendable, Identifiable {
     let nextAttemptAt: String?
     let lastError: String?
     let scheduled: Bool?
+    let inReplyTo: String?
+    let references: String?
+    let replyToMessageId: Int64?
 
     var asSummary: MessageSummary {
         MessageSummary(
@@ -606,7 +664,7 @@ struct PendingSend: Codable, Sendable, Identifiable {
             subject: subject.isEmpty ? "(no subject)" : subject,
             preview: (scheduled == true ? "Scheduled · " : lastError.map { "Not sent: \($0) · " } ?? "")
                 + body.prefix(160).replacingOccurrences(of: "\n", with: " "),
-            receivedAt: nextAttemptAt ?? createdAt, unread: false, starred: false,
+            receivedAt: nextAttemptAt ?? createdAt, unread: false, starred: false, answered: false,
             hasAttachments: !attachments.isEmpty, attachments: [], listUnsubscribe: nil,
             listUnsubscribeOneClick: nil)
     }
@@ -622,11 +680,17 @@ struct OutgoingMessage: Sendable {
     var body: String
     var attachments: [String]
     var bodyHtml: String? = nil
+    var replyToMessageId: Int64? = nil
+    var inReplyTo: String? = nil
+    var references: String? = nil
 
     var arguments: [String: Any] {
         var arguments: [String: Any] = ["account_id": accountId, "to": to, "cc": cc, "bcc": bcc, "subject": subject,
                                         "body": body, "attachments": attachments]
         if let bodyHtml { arguments["body_html"] = bodyHtml }
+        if let replyToMessageId { arguments["reply_to_message_id"] = replyToMessageId }
+        if let inReplyTo { arguments["in_reply_to"] = inReplyTo }
+        if let references { arguments["references"] = references }
         return arguments
     }
 }

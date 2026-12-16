@@ -151,6 +151,7 @@ struct SidebarView: View {
     private func count(for folder: String) -> Int {
         switch folder {
         case "Inbox": model.unifiedUnread["Inbox"] ?? 0
+        case "Spam": model.unifiedUnread["Spam"] ?? 0
         case "Outbox": model.outboxCount
         case "Snoozed": model.snoozedCount
         default: 0

@@ -82,6 +82,9 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
     val attachments = remember { mutableStateListOf<String>() }
     var draftId by remember { mutableStateOf<Long?>(null) }
     var openedDraft by remember { mutableStateOf(false) }
+    var replyToMessageId by remember { mutableStateOf<Long?>(null) }
+    var inReplyTo by remember { mutableStateOf<String?>(null) }
+    var references by remember { mutableStateOf<String?>(null) }
     var contacts by remember { mutableStateOf<List<Contact>>(emptyList()) }
     var focused by remember { mutableStateOf<String?>(null) }
     var fromMenu by remember { mutableStateOf(false) }
@@ -104,10 +107,14 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
             is ComposeRequest.Prefill -> {
                 accountId = request.accountId ?: accountId
                 to = request.to; cc = request.cc; bcc = request.bcc; subject = request.subject; body = request.body
+                replyToMessageId = request.replyToMessageId
+                inReplyTo = request.inReplyTo
+                references = request.references
                 attachments += request.attachments
                 request.bodyHtml?.let { html -> rich = true; editor.setHtml(html) }
             }
             is ComposeRequest.Reply -> detail(request.id)?.let { message ->
+                replyToMessageId = request.id
                 accountId = message.accountId ?: accountId
                 to = message.senderEmail
                 if (request.all) {
@@ -182,7 +189,8 @@ fun ComposeScreen(model: AppViewModel, request: ComposeRequest) {
         val account = accountId ?: return run { model.status = "Add an account before sending" }
         if (to.isBlank()) return run { model.status = "Add at least one recipient" }
         val draft = draftId
-        model.send(Outgoing(account, to, cc, bcc, subject, currentBody(), attachments.toList(), currentHtml()), at)
+        model.send(Outgoing(account, to, cc, bcc, subject, currentBody(), attachments.toList(), currentHtml(),
+            replyToMessageId, inReplyTo, references), at)
         scope.launch { draft?.let { runCatching { Core.run("drafts.delete", args { put("id", it) }) } } }
         model.back()
     }

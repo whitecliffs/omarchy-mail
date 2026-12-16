@@ -547,6 +547,7 @@ fn start_unsubscribe(state: &Rc<AppState>, message: &Message, header: &str) {
                         &body,
                         None,
                         &[],
+                        &crate::models::ReplyMetadata::default(),
                         Utc::now(),
                     )
                     .is_ok()
@@ -838,6 +839,7 @@ fn respond_to_invite(
                 &body,
                 None,
                 &[path],
+                &crate::models::ReplyMetadata::default(),
                 Utc::now(),
             );
             let _ = std::fs::remove_dir_all(&directory);
@@ -1129,6 +1131,7 @@ pub(super) struct Composed {
     pub body: String,
     pub body_html: Option<String>,
     pub attachments: Vec<PathBuf>,
+    pub reply: crate::models::ReplyMetadata,
 }
 
 /// Queues a composed message for `send_at`. With `undo_seconds` set, the
@@ -1167,6 +1170,7 @@ pub(super) fn queue_composed(
             &composed.body,
             composed.body_html.as_deref(),
             &composed.attachments,
+            &composed.reply,
             send_at,
         )
         .map_err(|e| e.to_string());

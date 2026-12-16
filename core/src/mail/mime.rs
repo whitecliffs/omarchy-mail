@@ -1,4 +1,4 @@
-use crate::models::AttachmentInfo;
+use crate::models::{AttachmentInfo, Message};
 use crate::security;
 use ammonia::Builder;
 use base64::Engine;
@@ -226,6 +226,7 @@ pub fn prepare_html_for_webview(
     attachments: &[AttachmentInfo],
     remote_images_allowed: bool,
     default_foreground: &str,
+    default_background: Option<&str>,
 ) -> String {
     let document = html_document(html);
     let mut body = String::with_capacity(html.len() + 256);
@@ -237,9 +238,294 @@ pub fn prepare_html_for_webview(
         false,
     );
     let default_foreground = valid_css_color(default_foreground).unwrap_or("#c1c497");
+    let default_background = default_background.and_then(valid_css_color);
+    // When a caller supplies the reader's canvas colour, paint it explicitly on
+    // the document instead of relying on WebKitGTK's transparent backing, which
+    // falls back to its own light/dark default (#1e1e1e in dark mode) and shows
+    // as a pale rectangle over Omarchy's theme background.
+    let (scheme, background) = match default_background {
+        Some(background) => (
+            if is_dark_css_color(background) {
+                "dark"
+            } else {
+                "light"
+            },
+            background,
+        ),
+        None => ("light dark", "transparent"),
+    };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>:root{{color-scheme:light dark;}}html,body{{margin:0;padding:0;background:transparent;}}body{{color:{default_foreground};font-family:system-ui,sans-serif;font-size:15px;line-height:1.45;overflow-wrap:anywhere;word-wrap:break-word;}}img{{max-width:100%;height:auto;}}table{{max-width:100%;}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;}}</style></head><body>{body}</body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>:root{{color-scheme:{scheme};}}html,body{{margin:0;padding:0;background:{background};}}body{{color:{default_foreground};font-family:system-ui,sans-serif;font-size:15px;line-height:1.45;overflow-wrap:anywhere;word-wrap:break-word;}}img{{max-width:100%;height:auto;}}table{{max-width:100%;}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;}}</style></head><body>{body}</body></html>"
     )
+}
+
+fn is_dark_css_color(value: &str) -> bool {
+    let hex = value.trim_start_matches('#');
+    let expanded = match hex.len() {
+        3 | 4 => hex
+            .chars()
+            .flat_map(|character| [character, character])
+            .collect::<String>(),
+        _ => hex.to_string(),
+    };
+    let (red, green, blue) = match (
+        u8::from_str_radix(&expanded[0..2], 16),
+        u8::from_str_radix(&expanded[2..4], 16),
+        u8::from_str_radix(&expanded[4..6], 16),
+    ) {
+        (Ok(red), Ok(green), Ok(blue)) => (red as f32, green as f32, blue as f32),
+        _ => return false,
+    };
+    (0.2126 * red + 0.7152 * green + 0.0722 * blue) < 128.0
+}
+
+/// Builds a safe, single-line print job title / default PDF filename from a
+/// message subject.
+pub fn print_job_title(subject: &str) -> String {
+    let collapsed = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    let filtered: String = collapsed
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let cleaned = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = cleaned.trim().trim_end_matches('.').trim();
+    let truncated: String = trimmed.chars().take(80).collect();
+    let title = truncated.trim().trim_end_matches('.').trim();
+    if title.is_empty() {
+        "Email".to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+/// Builds a light-mode, self-contained HTML document for printing a message
+/// (headers, sanitized HTML or plain-text body, inline images, and attachment
+/// summary) while honouring the caller's remote-image privacy decision.
+pub fn prepare_message_for_print(
+    message: &Message,
+    remote_images_allowed: bool,
+    formatted_date: &str,
+) -> String {
+    let subject = if message.subject.trim().is_empty() {
+        "(no subject)"
+    } else {
+        message.subject.trim()
+    };
+    let sender_name = message.sender_name.trim();
+    let sender_email = message.sender_email.trim();
+    let from = if message.folder == "Drafts" && sender_email.is_empty() {
+        "Draft (saved locally)".to_string()
+    } else if !sender_name.is_empty()
+        && !sender_email.is_empty()
+        && !sender_name.eq_ignore_ascii_case(sender_email)
+    {
+        format!("{sender_name} <{sender_email}>")
+    } else if !sender_email.is_empty() {
+        sender_email.to_string()
+    } else {
+        sender_name.to_string()
+    };
+
+    let (to, cc, bcc) = split_print_recipients(&message.recipients);
+    let date = if formatted_date.trim().is_empty() {
+        message.received_at.trim()
+    } else {
+        formatted_date.trim()
+    };
+
+    let mut meta_rows = String::new();
+    for (label, value) in [
+        ("From", from.as_str()),
+        ("To", to.as_str()),
+        ("Cc", cc.as_str()),
+        ("Bcc", bcc.as_str()),
+        ("Date", date),
+    ] {
+        if !value.is_empty() {
+            meta_rows.push_str(
+                "<div class=\"omarchy-print-meta-row\"><span class=\"omarchy-print-meta-label\">",
+            );
+            meta_rows.push_str(label);
+            meta_rows.push_str(":</span><span class=\"omarchy-print-meta-value\">");
+            meta_rows.push_str(&escape_xml_text(value));
+            meta_rows.push_str("</span></div>");
+        }
+    }
+
+    let body_markup = if let Some(html) = message
+        .body_html
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let document = html_document(html);
+        let mut body = String::with_capacity(html.len() + 256);
+        serialize_webview_node(
+            &document,
+            &mut body,
+            &message.attachments,
+            remote_images_allowed,
+            false,
+        );
+        body
+    } else {
+        let normalized = message.body.replace("\r\n", "\n").replace('\r', "\n");
+        format!(
+            "<div id=\"omarchy-print-plain\">{}</div>",
+            escape_xml_text(&normalized)
+        )
+    };
+
+    let inline_section = {
+        let mut items = String::new();
+        for attachment in message.attachments.iter().filter(|attachment| {
+            is_inline_image_attachment(attachment)
+                && !message
+                    .body_html
+                    .as_deref()
+                    .is_some_and(|html| html_references_cid(html, attachment.content_id.as_deref()))
+        }) {
+            if !attachment.cache_path.is_empty()
+                && let Ok(bytes) = fs::read(&attachment.cache_path)
+            {
+                let mime = attachment
+                    .content_type
+                    .split(';')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("image/png");
+                items.push_str("<img src=\"data:");
+                items.push_str(&escape_html_attribute(mime));
+                items.push_str(";base64,");
+                items.push_str(&base64::engine::general_purpose::STANDARD.encode(bytes));
+                items.push_str("\" alt=\"");
+                items.push_str(&escape_html_attribute(&attachment.filename));
+                items.push_str("\">");
+            }
+        }
+        if items.is_empty() {
+            String::new()
+        } else {
+            format!("<section id=\"omarchy-print-inline-images\">{items}</section>")
+        }
+    };
+
+    let attachments_section = {
+        let files: Vec<&AttachmentInfo> = message
+            .attachments
+            .iter()
+            .filter(|attachment| !is_inline_image_attachment(attachment))
+            .collect();
+        if files.is_empty() {
+            String::new()
+        } else {
+            let mut items = String::new();
+            for attachment in files {
+                items.push_str("<li>");
+                items.push_str(&escape_xml_text(&attachment.filename));
+                if attachment.size > 0 {
+                    items.push_str(" (");
+                    items.push_str(&format_print_bytes(attachment.size));
+                    items.push(')');
+                }
+                items.push_str("</li>");
+            }
+            format!(
+                "<footer id=\"omarchy-print-attachments\"><h2>Attachments</h2><ul>{items}</ul></footer>"
+            )
+        }
+    };
+
+    let print_chrome_css = concat!(
+        "#omarchy-print-header{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif !important;color:#111111 !important;background:#ffffff !important;margin:0 0 16px 0 !important;padding:0 0 12px 0 !important;border-bottom:1px solid #d4d4d8 !important;break-inside:avoid;page-break-inside:avoid;}",
+        "#omarchy-print-subject{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif !important;font-size:18px !important;font-weight:600 !important;line-height:1.3 !important;color:#111111 !important;margin:0 0 8px 0 !important;padding:0 !important;}",
+        "#omarchy-print-meta{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif !important;font-size:12px !important;line-height:1.45 !important;color:#3f3f46 !important;margin:0 !important;padding:0 !important;}",
+        ".omarchy-print-meta-row{display:flex !important;gap:8px !important;margin:2px 0 !important;padding:0 !important;}",
+        ".omarchy-print-meta-label{font-weight:600 !important;color:#52525b !important;min-width:44px !important;flex:0 0 auto !important;}",
+        ".omarchy-print-meta-value{color:#18181b !important;overflow-wrap:anywhere !important;word-break:break-word !important;}",
+        "#omarchy-print-body{margin:0 !important;padding:0 !important;background:#ffffff !important;color:#111111 !important;}",
+        "#omarchy-print-plain{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif !important;font-size:13px !important;line-height:1.55 !important;color:#111111 !important;white-space:pre-wrap !important;overflow-wrap:anywhere !important;word-break:break-word !important;margin:0 !important;padding:0 !important;}",
+        "#omarchy-print-inline-images{margin:16px 0 0 0 !important;padding:0 !important;display:flex !important;flex-direction:column !important;gap:12px !important;}",
+        "#omarchy-print-inline-images img{display:block !important;max-width:100% !important;height:auto !important;break-inside:avoid;page-break-inside:avoid;}",
+        "#omarchy-print-attachments{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif !important;color:#111111 !important;background:#ffffff !important;margin:20px 0 0 0 !important;padding:12px 0 0 0 !important;border-top:1px solid #d4d4d8 !important;break-inside:avoid;page-break-inside:avoid;}",
+        "#omarchy-print-attachments h2{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif !important;font-size:12px !important;font-weight:600 !important;color:#52525b !important;text-transform:uppercase !important;letter-spacing:0.04em !important;margin:0 0 6px 0 !important;padding:0 !important;}",
+        "#omarchy-print-attachments ul{margin:0 !important;padding:0 0 0 18px !important;font-size:12px !important;line-height:1.5 !important;color:#18181b !important;}",
+        "#omarchy-print-attachments li{margin:2px 0 !important;padding:0 !important;overflow-wrap:anywhere !important;}"
+    );
+
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style>:root{{color-scheme:light;}}html,body{{margin:0;padding:0;background:#ffffff;color:#111111;}}body{{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif;font-size:13px;line-height:1.5;overflow-wrap:anywhere;word-wrap:break-word;}}img{{max-width:100%;height:auto;}}table{{max-width:100%;}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;}}</style></head><body><header id=\"omarchy-print-header\"><h1 id=\"omarchy-print-subject\">{title}</h1><div id=\"omarchy-print-meta\">{meta_rows}</div></header><main id=\"omarchy-print-body\">{body_markup}</main>{inline_section}{attachments_section}<style>{print_chrome_css}</style></body></html>",
+        title = escape_xml_text(subject),
+    )
+}
+
+fn split_print_recipients(recipients: &str) -> (String, String, String) {
+    let mut to = Vec::new();
+    let mut cc = Vec::new();
+    let mut bcc = Vec::new();
+    for line in recipients.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ignore_case(line, "cc:") {
+            let value = rest.trim();
+            if !value.is_empty() {
+                cc.push(value.to_string());
+            }
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(line, "bcc:") {
+            let value = rest.trim();
+            if !value.is_empty() {
+                bcc.push(value.to_string());
+            }
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(line, "to:") {
+            let value = rest.trim();
+            if !value.is_empty() {
+                to.push(value.to_string());
+            }
+        } else {
+            to.push(line.to_string());
+        }
+    }
+    (to.join(", "), cc.join(", "), bcc.join(", "))
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        .then(|| &value[prefix.len()..])
+}
+
+fn is_inline_image_attachment(attachment: &AttachmentInfo) -> bool {
+    attachment.content_id.is_some()
+        && attachment
+            .content_type
+            .to_ascii_lowercase()
+            .starts_with("image/")
+}
+
+fn html_references_cid(html: &str, content_id: Option<&str>) -> bool {
+    let Some(content_id) = content_id else {
+        return false;
+    };
+    let trimmed = content_id.trim_matches(['<', '>']);
+    !trimmed.is_empty()
+        && html
+            .to_ascii_lowercase()
+            .contains(&format!("cid:{}", trimmed.to_ascii_lowercase()))
+}
+
+fn format_print_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn serialize_webview_node(
@@ -1507,8 +1793,22 @@ mod tests {
     }
 
     #[test]
+    fn webview_uses_the_caller_canvas_instead_of_webkits_default() {
+        let html = "<p>Hello</p>";
+        let dark = prepare_html_for_webview(html, &[], false, "#d6d5bc", Some("#0b1b2b"));
+        assert!(dark.contains("color-scheme:dark"));
+        assert!(dark.contains("background:#0b1b2b"));
+        let light = prepare_html_for_webview(html, &[], false, "#111111", Some("#f5f5f5"));
+        assert!(light.contains("color-scheme:light"));
+        assert!(light.contains("background:#f5f5f5"));
+        let transparent = prepare_html_for_webview(html, &[], false, "#111111", None);
+        assert!(transparent.contains("color-scheme:light dark"));
+        assert!(transparent.contains("background:transparent"));
+    }
+
+    #[test]
     fn outlook_css_in_comments_does_not_hide_the_message() {
-        let prepared = prepare_html_for_webview(OUTLOOK, &[], false, "#000000");
+        let prepared = prepare_html_for_webview(OUTLOOK, &[], false, "#000000", None);
         let body = &prepared[prepared.find("<body>").unwrap()..];
         let style_end = body.find("</style>").expect("style element is closed");
         let text_at = body
@@ -1781,7 +2081,7 @@ mod tests {
             "</body></html>"
         );
 
-        let prepared = prepare_html_for_webview(html, &[], true, "#d6d5bc");
+        let prepared = prepare_html_for_webview(html, &[], true, "#d6d5bc", None);
         assert_eq!(prepared.matches("<body>").count(), 1);
         assert!(prepared.contains("font-family: Arial"));
         assert!(prepared.contains("font-size: 18px"));
@@ -1790,7 +2090,7 @@ mod tests {
         assert!(prepared.contains("<a class=\"button\""));
         assert!(prepared.contains("https://images.example.test/hero.png"));
 
-        let blocked = prepare_html_for_webview(html, &[], false, "#d6d5bc");
+        let blocked = prepare_html_for_webview(html, &[], false, "#d6d5bc", None);
         assert!(blocked.contains("font-family: Arial"));
         assert!(blocked.contains("<table"));
         assert!(blocked.contains("<a class=\"button\""));
@@ -1798,5 +2098,183 @@ mod tests {
         assert!(!blocked.contains("https://images.example.test/background.png"));
         assert!(blocked.contains("data:image/svg+xml;base64,"));
         assert!(!blocked.contains("@import"));
+    }
+
+    #[test]
+    fn print_job_title_sanitizes_and_bounds_subject() {
+        assert_eq!(print_job_title("   "), "Email");
+        assert_eq!(print_job_title("///:::***?\"<>|"), "Email");
+        assert_eq!(
+            print_job_title("  Re:\tQuarterly / Review\\2026... "),
+            "Re Quarterly Review2026"
+        );
+        let long = "é".repeat(95);
+        let bounded = print_job_title(&long);
+        assert_eq!(bounded.chars().count(), 80);
+    }
+
+    #[test]
+    fn prepares_plain_text_message_for_print() {
+        let message = Message {
+            id: 1,
+            account_id: Some(1),
+            folder: "Inbox".into(),
+            remote_uid: None,
+            uidvalidity: None,
+            message_id: None,
+            thread_key: None,
+            sender_name: "Alice <script>".into(),
+            sender_email: "alice@example.com".into(),
+            recipients: "bob@example.com".into(),
+            subject: "".into(),
+            preview: String::new(),
+            body: "Line 1\r\n<script>alert(1)</script>\rLine 3".into(),
+            body_html: None,
+            received_at: "2026-11-25T10:00:00Z".into(),
+            unread: false,
+            starred: false,
+            answered: false,
+            has_attachments: true,
+            attachments: vec![AttachmentInfo {
+                filename: "report <final>.pdf".into(),
+                content_type: "application/pdf".into(),
+                size: 2048,
+                cache_path: String::new(),
+                content_id: None,
+            }],
+            thread_size: 1,
+            list_unsubscribe: None,
+            list_unsubscribe_one_click: false,
+        };
+
+        let printed = prepare_message_for_print(&message, false, "Wed, 25 Nov 2026 at 10:00");
+        assert!(printed.contains("color-scheme:light;"));
+        assert!(!printed.contains("@page"));
+        assert!(printed.contains("<title>(no subject)</title>"));
+        assert!(printed.contains("Alice &lt;script&gt; &lt;alice@example.com&gt;"));
+        assert!(printed.contains("bob@example.com"));
+        assert!(printed.contains("Wed, 25 Nov 2026 at 10:00"));
+        assert!(printed.contains("<div id=\"omarchy-print-plain\">Line 1\n&lt;script&gt;alert(1)&lt;/script&gt;\nLine 3</div>"));
+        assert!(printed.contains("<footer id=\"omarchy-print-attachments\">"));
+        assert!(printed.contains("report &lt;final&gt;.pdf (2 KB)"));
+        assert!(!printed.contains("<script>"));
+    }
+
+    #[test]
+    fn prepares_html_message_with_inline_and_remote_images_for_print() {
+        let dir = tempfile::tempdir().unwrap();
+        let cid_path = dir.path().join("logo.png");
+        let extra_path = dir.path().join("extra.png");
+        fs::write(&cid_path, b"LOGO_BYTES").unwrap();
+        fs::write(&extra_path, b"EXTRA_BYTES").unwrap();
+
+        let message = Message {
+            id: 2,
+            account_id: Some(1),
+            folder: "Inbox".into(),
+            remote_uid: None,
+            uidvalidity: None,
+            message_id: None,
+            thread_key: None,
+            sender_name: "News".into(),
+            sender_email: "news@example.com".into(),
+            recipients: "you@example.com".into(),
+            subject: "HTML Release".into(),
+            preview: String::new(),
+            body: String::new(),
+            body_html: Some(
+                "<script>evil()</script><p>Hi</p><img src=\"cid:logo@id\" alt=\"Logo\"><img src=\"https://cdn.example.com/pic.png\" alt=\"Pic\">".into(),
+            ),
+            received_at: "2026-11-25T10:00:00Z".into(),
+            unread: false,
+            starred: false,
+            answered: false,
+            has_attachments: true,
+            attachments: vec![
+                AttachmentInfo {
+                    filename: "logo.png".into(),
+                    content_type: "image/png; name=\"logo.png\"".into(),
+                    size: 10,
+                    cache_path: cid_path.to_string_lossy().into(),
+                    content_id: Some("<logo@id>".into()),
+                },
+                AttachmentInfo {
+                    filename: "extra.png".into(),
+                    content_type: "image/png".into(),
+                    size: 11,
+                    cache_path: extra_path.to_string_lossy().into(),
+                    content_id: Some("<extra@id>".into()),
+                },
+            ],
+            thread_size: 1,
+            list_unsubscribe: None,
+            list_unsubscribe_one_click: false,
+        };
+
+        let blocked = prepare_message_for_print(&message, false, "");
+        assert!(!blocked.contains("<script>"));
+        assert!(!blocked.contains("evil()"));
+        assert!(blocked.contains("2026-11-25T10:00:00Z"));
+        assert!(
+            blocked.contains(&format!(
+                "data:image/png; name=\"logo.png\";base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(b"LOGO_BYTES")
+            )) || blocked.contains(&format!(
+                "data:image/png; name=&quot;logo.png&quot;;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(b"LOGO_BYTES")
+            ))
+        );
+        assert!(blocked.contains("<section id=\"omarchy-print-inline-images\">"));
+        assert!(blocked.contains(&format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(b"EXTRA_BYTES")
+        )));
+        assert!(!blocked.contains("https://cdn.example.com/pic.png"));
+        assert!(!blocked.contains("<footer id=\"omarchy-print-attachments\">"));
+
+        let allowed = prepare_message_for_print(&message, true, "");
+        assert!(allowed.contains("https://cdn.example.com/pic.png"));
+    }
+
+    #[test]
+    fn prepares_draft_and_cc_bcc_recipients_for_print() {
+        let message = Message {
+            id: 3,
+            account_id: None,
+            folder: "Drafts".into(),
+            remote_uid: None,
+            uidvalidity: None,
+            message_id: None,
+            thread_key: None,
+            sender_name: String::new(),
+            sender_email: String::new(),
+            recipients: "ann@example.com\nCc: bob@example.com\nBcc: carol@example.com".into(),
+            subject: "Plan".into(),
+            preview: String::new(),
+            body: "Hello".into(),
+            body_html: Some("<p><b>Hello</b></p>".into()),
+            received_at: "2026-11-25T12:00:00Z".into(),
+            unread: false,
+            starred: false,
+            answered: false,
+            has_attachments: false,
+            attachments: Vec::new(),
+            thread_size: 1,
+            list_unsubscribe: None,
+            list_unsubscribe_one_click: false,
+        };
+
+        let printed = prepare_message_for_print(&message, false, "");
+        assert!(printed.contains("Draft (saved locally)"));
+        assert!(printed.contains(
+            ">To:</span><span class=\"omarchy-print-meta-value\">ann@example.com</span>"
+        ));
+        assert!(printed.contains(
+            ">Cc:</span><span class=\"omarchy-print-meta-value\">bob@example.com</span>"
+        ));
+        assert!(printed.contains(
+            ">Bcc:</span><span class=\"omarchy-print-meta-value\">carol@example.com</span>"
+        ));
+        assert!(printed.contains("<p><b>Hello</b></p>"));
     }
 }

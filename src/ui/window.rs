@@ -2,7 +2,7 @@ use crate::database::Database;
 use crate::mail;
 use crate::models::{
     Account, AttachmentInfo, AuthMethod, CalendarEvent, MailFolder, Message, PendingSend,
-    SecurityMode, ServerConfig, TodoItem,
+    ReplyMetadata, SecurityMode, ServerConfig, TodoItem,
 };
 use crate::preferences;
 use crate::theme;
@@ -21,6 +21,7 @@ use std::time::Duration;
 use webkit6::prelude::*;
 
 mod extras;
+mod print;
 
 const MESSAGE_PAGE_SIZE: usize = 100;
 
@@ -81,6 +82,8 @@ struct AppState {
     load_more: gtk::Button,
     message_offset: Cell<usize>,
     has_more_messages: Cell<bool>,
+    active_prints: RefCell<HashMap<u64, print::ActivePrint>>,
+    print_generation: Cell<u64>,
     demo_mode: bool,
 }
 
@@ -319,6 +322,8 @@ pub fn build_window(application: &adw::Application) {
             0
         }),
         has_more_messages: Cell::new(false),
+        active_prints: RefCell::new(HashMap::new()),
+        print_generation: Cell::new(0),
         demo_mode,
     });
 
@@ -536,7 +541,7 @@ fn connect_message_selection(state: &Rc<AppState>, row: &gtk::ListBoxRow) {
     gesture.set_button(1);
     gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
     let state_for_click = state.clone();
-    gesture.connect_pressed(move |gesture, _, _, _| {
+    gesture.connect_pressed(move |gesture, n_press, _, _| {
         let Some(widget) = gesture.widget() else {
             return;
         };
@@ -551,6 +556,22 @@ fn connect_message_selection(state: &Rc<AppState>, row: &gtk::ListBoxRow) {
         let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
         let list = &state_for_click.message_list;
+        if n_press == 2 && !control && !shift {
+            let message_id = message_row_id(&row);
+            let message = message_id.and_then(|id| {
+                state_for_click
+                    .messages
+                    .borrow()
+                    .iter()
+                    .find(|message| message.id == id)
+                    .cloned()
+            });
+            if let Some(message) = message {
+                open_message_window(&state_for_click, message);
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                return;
+            }
+        }
 
         if shift {
             let anchor = state_for_click.selection_anchor.get().unwrap_or(index);
@@ -758,6 +779,22 @@ fn connect_keyboard_shortcuts(state: &Rc<AppState>) {
         glib::Propagation::Stop
     });
     state.window.add_controller(controller);
+
+    let capture = gtk::EventControllerKey::new();
+    capture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let state_for_print = state.clone();
+    capture.connect_key_pressed(move |_, key, _, modifiers| {
+        let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+        let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+        let super_ = modifiers.contains(gdk::ModifierType::SUPER_MASK);
+        let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+        if control && !alt && !super_ && !shift && (key == gdk::Key::p || key == gdk::Key::P) {
+            print::print_selected_message(&state_for_print);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    state.window.add_controller(capture);
 }
 
 fn build_filter_bar() -> (gtk::Box, gtk::SearchEntry, gtk::Button, gtk::Button) {
@@ -1262,7 +1299,7 @@ fn render_sidebar(state: &Rc<AppState>) {
                 (!state.demo_mode)
                     .then(|| state.database.snoozed_count().ok())
                     .flatten()
-            } else if account_id.is_some() || folder == "Inbox" {
+            } else if account_id.is_some() || folder == "Inbox" || folder == "Spam" {
                 if state.demo_mode {
                     Some(
                         state
@@ -1332,6 +1369,26 @@ fn render_sidebar(state: &Rc<AppState>) {
                     .count()
             })
     };
+    let spam_unread = if state.demo_mode {
+        state
+            .messages
+            .borrow()
+            .iter()
+            .filter(|message| message.unread && message.folder.eq_ignore_ascii_case("Spam"))
+            .count()
+    } else {
+        state
+            .database
+            .unread_count(None, "Spam")
+            .unwrap_or_else(|_| {
+                state
+                    .messages
+                    .borrow()
+                    .iter()
+                    .filter(|message| message.unread && message.folder.eq_ignore_ascii_case("Spam"))
+                    .count()
+            })
+    };
     let outbox_count = if state.demo_mode {
         0
     } else {
@@ -1354,6 +1411,7 @@ fn render_sidebar(state: &Rc<AppState>) {
         ("Outbox", "mail-send-symbolic", Some(outbox_count)),
         ("Snoozed", "alarm-symbolic", Some(snoozed_count)),
         ("Archive", "archive-symbolic", None),
+        ("Spam", "mail-mark-junk-symbolic", Some(spam_unread)),
         ("Trash", "user-trash-symbolic", None),
     ] {
         inner.append(&sidebar_action_row(
@@ -2350,6 +2408,28 @@ fn account_expander(account: &Account, state: Rc<AppState>) -> gtk::Expander {
         expander.set_expanded(true);
         return expander;
     };
+    let account_label = if account.display_name.is_empty() {
+        account.email.clone()
+    } else {
+        account.display_name.clone()
+    };
+    let state_for_menu = state.clone();
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    gesture.connect_pressed(move |gesture, _, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        open_account_menu(
+            state_for_menu.clone(),
+            &widget,
+            account_id,
+            &account_label,
+            x,
+            y,
+        );
+    });
+    title.add_controller(gesture);
     let expanded = state
         .account_expanded
         .borrow()
@@ -2566,6 +2646,14 @@ fn open_empty_trash_dialog(state: Rc<AppState>) {
         }
         _ => return,
     };
+    open_empty_trash_dialog_for(state, account_ids);
+}
+
+fn open_empty_trash_dialog_for_account(state: Rc<AppState>, account_id: i64) {
+    open_empty_trash_dialog_for(state, Some(vec![account_id]));
+}
+
+fn open_empty_trash_dialog_for(state: Rc<AppState>, account_ids: Option<Vec<i64>>) {
     let accounts = {
         let configured = state.accounts.borrow();
         configured
@@ -2971,6 +3059,7 @@ fn pending_send_message(send: &PendingSend, account: &Account) -> Message {
         received_at: send.created_at.clone(),
         unread: false,
         starred: false,
+        answered: false,
         has_attachments: !attachments.is_empty(),
         attachments,
         thread_size: 1,
@@ -3524,6 +3613,7 @@ fn group_messages(messages: Vec<Message>) -> Vec<Message> {
             *count += 1;
             representative.unread |= message.unread;
             representative.starred |= message.starred;
+            representative.answered |= message.answered;
             representative.has_attachments |= message.has_attachments;
             representative.thread_size = *count as u32;
         } else {
@@ -3766,6 +3856,9 @@ fn message_accessible_label(message: &Message, date_time_format: &str) -> String
     if message.has_attachments {
         accessible_label.push_str(". Has attachments");
     }
+    if message.answered {
+        accessible_label.push_str(". Replied");
+    }
     accessible_label
 }
 
@@ -3836,6 +3929,12 @@ fn message_row(message: &Message, date_time_format: &str) -> (gtk::ListBoxRow, g
     trailing.append(&date);
     let markers = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     markers.set_halign(gtk::Align::End);
+    if message.answered {
+        let replied = gtk::Image::from_icon_name("mail-replied-symbolic");
+        replied.add_css_class("mail-replied");
+        replied.set_tooltip_text(Some("Replied"));
+        markers.append(&replied);
+    }
     if message.has_attachments {
         let attachment = gtk::Image::from_icon_name("mail-attachment-symbolic");
         attachment.add_css_class("mail-attachment");
@@ -3992,6 +4091,69 @@ fn open_folder_menu(
         });
         menu.append(&delete);
     }
+    popover.set_child(Some(&menu));
+    popover.popup();
+}
+
+fn open_account_menu(
+    state: Rc<AppState>,
+    parent: &gtk::Widget,
+    account_id: i64,
+    account_label: &str,
+    x: f64,
+    y: f64,
+) {
+    let popover = gtk::Popover::new();
+    popover.set_has_arrow(true);
+    popover.set_parent(parent);
+    popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    menu.set_margin_top(6);
+    menu.set_margin_bottom(6);
+    menu.set_margin_start(6);
+    menu.set_margin_end(6);
+    let heading = gtk::Label::new(Some(account_label));
+    heading.set_xalign(0.0);
+    heading.add_css_class("mail-section-label");
+    heading.set_margin_start(8);
+    heading.set_margin_end(8);
+    heading.set_margin_bottom(4);
+    menu.append(&heading);
+
+    let check = gtk::Button::with_label("Check for New Mail");
+    check.set_has_frame(false);
+    let state_for_check = state.clone();
+    let popover_for_check = popover.clone();
+    check.connect_clicked(move |_| {
+        sync_folder_for_scope(&state_for_check, account_id, "Inbox");
+        popover_for_check.popdown();
+    });
+    menu.append(&check);
+
+    let new_folder = gtk::Button::with_label("New Folder…");
+    new_folder.set_has_frame(false);
+    let state_for_new = state.clone();
+    let popover_for_new = popover.clone();
+    new_folder.connect_clicked(move |_| {
+        open_new_folder_dialog(state_for_new.clone(), account_id);
+        popover_for_new.popdown();
+    });
+    menu.append(&new_folder);
+
+    let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+    separator.set_margin_top(4);
+    separator.set_margin_bottom(4);
+    menu.append(&separator);
+
+    let empty_trash = gtk::Button::with_label("Empty Trash…");
+    empty_trash.set_has_frame(false);
+    let state_for_empty = state.clone();
+    let popover_for_empty = popover.clone();
+    empty_trash.connect_clicked(move |_| {
+        open_empty_trash_dialog_for_account(state_for_empty.clone(), account_id);
+        popover_for_empty.popdown();
+    });
+    menu.append(&empty_trash);
     popover.set_child(Some(&menu));
     popover.popup();
 }
@@ -4438,6 +4600,19 @@ fn open_message_menu(state: Rc<AppState>, row: &gtk::ListBoxRow, message_id: i64
         });
         menu.append(&button);
     }
+    let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+    separator.set_margin_top(4);
+    separator.set_margin_bottom(4);
+    menu.append(&separator);
+    let print = gtk::Button::with_label("Print…");
+    print.set_has_frame(false);
+    let state_for_print = state.clone();
+    let popover_for_print = popover.clone();
+    print.connect_clicked(move |_| {
+        print::print_message_by_id(&state_for_print, message_id);
+        popover_for_print.popdown();
+    });
+    menu.append(&print);
     popover.set_child(Some(&menu));
     popover.popup();
 }
@@ -4953,222 +5128,7 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
             content.append(&back);
         }
 
-        let subject = gtk::Label::new(Some(&message.subject));
-        subject.set_xalign(0.0);
-        subject.set_wrap(true);
-        subject.add_css_class("mail-reader-subject");
-        content.append(&subject);
-
-        let sender_line = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-        sender_line.set_margin_top(16);
-        let sender_name = if message.folder == "Drafts" {
-            "Draft"
-        } else {
-            message.sender_name.as_str()
-        };
-        let sender = gtk::Label::new(Some(sender_name));
-        sender.add_css_class("mail-reader-sender");
-        sender_line.append(&sender);
-        let sender_address = if message.folder == "Drafts" {
-            "saved locally".to_string()
-        } else {
-            format!("<{}>", message.sender_email)
-        };
-        let email = gtk::Label::new(Some(&sender_address));
-        email.add_css_class("mail-reader-meta");
-        sender_line.append(&email);
-        let date = gtk::Label::new(Some(&format_message_datetime_with_format(
-            &message.received_at,
-            &state.preferences.borrow().date_time_format,
-        )));
-        date.add_css_class("mail-reader-meta");
-        date.set_hexpand(true);
-        date.set_xalign(1.0);
-        sender_line.append(&date);
-        content.append(&sender_line);
-
-        let recipients = gtk::Label::new(Some(&format!("To {}", message.recipients)));
-        recipients.set_xalign(0.0);
-        recipients.add_css_class("mail-reader-meta");
-        content.append(&recipients);
-
-        if let Some(body_html) = message.body_html.as_deref() {
-            if let Some(notice) = remote_image_block_notice(state, &message, body_html) {
-                content.append(&notice);
-            }
-        }
-
-        let pending_send = if message.folder == "Outbox" {
-            message.id.checked_neg().and_then(|send_id| {
-                state
-                    .database
-                    .pending_sends(None)
-                    .ok()?
-                    .into_iter()
-                    .find(|send| send.id == send_id)
-            })
-        } else {
-            None
-        };
-        if let Some(send) = pending_send {
-            append_outbox_controls(&content, state, &send);
-        } else if message.folder == "Drafts" {
-            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            actions.set_margin_top(20);
-
-            let edit = icon_button("document-edit-symbolic", "Continue editing this draft");
-            edit.set_label("Edit draft");
-            edit.set_use_underline(false);
-            let state_for_edit = state.clone();
-            let draft_for_edit = message.clone();
-            edit.connect_clicked(move |_| {
-                open_compose_with_context(
-                    state_for_edit.clone(),
-                    Some(ComposeContext::Draft(draft_for_edit.clone())),
-                );
-            });
-            actions.append(&edit);
-
-            let delete = icon_button("user-trash-symbolic", "Delete this draft");
-            delete.set_label("Delete");
-            delete.set_use_underline(false);
-            let state_for_delete = state.clone();
-            let draft_id = message.id;
-            delete.connect_clicked(move |_| delete_local_message(&state_for_delete, draft_id));
-            actions.append(&delete);
-            content.append(&actions);
-        } else {
-            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            actions.set_margin_top(20);
-            let reader_message_id = message.id;
-            for (label, icon) in [
-                ("Reply", "mail-reply-sender-symbolic"),
-                ("Reply all", "mail-reply-all-symbolic"),
-                ("Forward", "mail-forward-symbolic"),
-                ("Archive", "archive-symbolic"),
-                ("Delete", "user-trash-symbolic"),
-            ] {
-                let button = icon_button(icon, label);
-                button.set_label(label);
-                button.set_use_underline(false);
-                let state = state.clone();
-                let label_owned = label.to_string();
-                let message_for_compose = message.clone();
-                let action = match label {
-                    "Archive" => Some("archive"),
-                    "Delete" => Some("trash"),
-                    _ => None,
-                };
-                button.connect_clicked(move |_| {
-                    if let Some(action) = action {
-                        apply_message_action(&state, reader_message_id, action);
-                    } else if label_owned == "Reply" {
-                        open_compose_with_context(
-                            state.clone(),
-                            Some(ComposeContext::Reply {
-                                message: message_for_compose.clone(),
-                                reply_all: false,
-                            }),
-                        );
-                    } else if label_owned == "Reply all" {
-                        open_compose_with_context(
-                            state.clone(),
-                            Some(ComposeContext::Reply {
-                                message: message_for_compose.clone(),
-                                reply_all: true,
-                            }),
-                        );
-                    } else if label_owned == "Forward" {
-                        open_compose_with_context(
-                            state.clone(),
-                            Some(ComposeContext::Forward(message_for_compose.clone())),
-                        );
-                    } else {
-                        set_status(&state, &format!("{label_owned} ready"));
-                    }
-                });
-                actions.append(&button);
-            }
-            let message_for_calendar = message.clone();
-            let state_for_calendar = state.clone();
-            let calendar = gtk::Button::with_label("Add to calendar");
-            calendar.set_has_frame(false);
-            calendar.connect_clicked(move |_| {
-                open_calendar_event_dialog(
-                    state_for_calendar.clone(),
-                    state_for_calendar.window.clone().upcast(),
-                    Some(message_for_calendar.clone()),
-                    false,
-                    None,
-                    None,
-                    None,
-                )
-            });
-            // Secondary tools sit on their own row so the main actions never overflow.
-            let secondary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            secondary.set_margin_top(6);
-            secondary.append(&calendar);
-            let message_for_todo = message.clone();
-            let state_for_todo = state.clone();
-            let todo = gtk::Button::with_label("Create todo");
-            todo.set_has_frame(false);
-            todo.connect_clicked(move |_| {
-                open_todo_dialog(
-                    state_for_todo.clone(),
-                    state_for_todo.window.clone().upcast(),
-                    Some(message_for_todo.clone()),
-                    false,
-                    None,
-                )
-            });
-            secondary.append(&todo);
-            extras::append_message_tools(&secondary, &content, state, &message);
-            content.append(&actions);
-            content.append(&secondary);
-        }
-
-        let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
-        rule.set_margin_top(22);
-        rule.set_margin_bottom(24);
-        content.append(&rule);
-
-        if conversation.len() > 1 {
-            let conversation_label = gtk::Label::new(Some(&format!(
-                "Conversation · {} messages",
-                conversation.len()
-            )));
-            conversation_label.set_xalign(0.0);
-            conversation_label.add_css_class("mail-conversation-label");
-            conversation_label.set_margin_bottom(8);
-            content.append(&conversation_label);
-
-            for related in conversation
-                .iter()
-                .filter(|related| related.id != message.id)
-            {
-                let title = format!(
-                    "{}  ·  {}",
-                    related.sender_name,
-                    format_message_datetime_with_format(
-                        &related.received_at,
-                        &state.preferences.borrow().date_time_format,
-                    )
-                );
-                let expander = gtk::Expander::new(Some(&title));
-                expander.add_css_class("mail-conversation-expander");
-                expander.set_margin_bottom(8);
-                expander.set_expanded(false);
-                let older = gtk::Box::new(gtk::Orientation::Vertical, 0);
-                older.set_margin_start(10);
-                older.set_margin_end(10);
-                older.set_margin_top(10);
-                older.set_margin_bottom(10);
-                append_message_content(&older, state, related);
-                expander.set_child(Some(&older));
-                content.append(&expander);
-            }
-        }
-        append_message_content(&content, state, &message);
+        build_reader_content(&content, state, &message, &conversation);
         scroll.set_child(Some(&content));
         state.reader.append(&scroll);
     } else if state.accounts.borrow().is_empty() && !state.demo_mode {
@@ -5204,6 +5164,284 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
     }
 }
 
+fn build_reader_content(
+    content: &gtk::Box,
+    state: &Rc<AppState>,
+    message: &Message,
+    conversation: &[Message],
+) {
+    let subject = gtk::Label::new(Some(&message.subject));
+    subject.set_xalign(0.0);
+    subject.set_wrap(true);
+    subject.add_css_class("mail-reader-subject");
+    content.append(&subject);
+
+    let sender_line = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+    sender_line.set_margin_top(16);
+    let sender_name = if message.folder == "Drafts" {
+        "Draft"
+    } else {
+        message.sender_name.as_str()
+    };
+    let sender = gtk::Label::new(Some(sender_name));
+    sender.add_css_class("mail-reader-sender");
+    sender_line.append(&sender);
+    let sender_address = if message.folder == "Drafts" {
+        "saved locally".to_string()
+    } else {
+        format!("<{}>", message.sender_email)
+    };
+    let email = gtk::Label::new(Some(&sender_address));
+    email.add_css_class("mail-reader-meta");
+    sender_line.append(&email);
+    let date = gtk::Label::new(Some(&format_message_datetime_with_format(
+        &message.received_at,
+        &state.preferences.borrow().date_time_format,
+    )));
+    date.add_css_class("mail-reader-meta");
+    date.set_hexpand(true);
+    date.set_xalign(1.0);
+    sender_line.append(&date);
+    content.append(&sender_line);
+
+    let recipients = gtk::Label::new(Some(&format!("To {}", message.recipients)));
+    recipients.set_xalign(0.0);
+    recipients.add_css_class("mail-reader-meta");
+    content.append(&recipients);
+
+    if let Some(body_html) = message.body_html.as_deref() {
+        if let Some(notice) = remote_image_block_notice(state, message, body_html) {
+            content.append(&notice);
+        }
+    }
+
+    let pending_send = if message.folder == "Outbox" {
+        message.id.checked_neg().and_then(|send_id| {
+            state
+                .database
+                .pending_sends(None)
+                .ok()?
+                .into_iter()
+                .find(|send| send.id == send_id)
+        })
+    } else {
+        None
+    };
+    if let Some(send) = pending_send {
+        append_outbox_controls(&content, state, message, &send);
+    } else if message.folder == "Drafts" {
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.set_margin_top(20);
+
+        let edit = icon_button("document-edit-symbolic", "Continue editing this draft");
+        edit.set_label("Edit draft");
+        edit.set_use_underline(false);
+        let state_for_edit = state.clone();
+        let draft_for_edit = message.clone();
+        edit.connect_clicked(move |_| {
+            open_compose_with_context(
+                state_for_edit.clone(),
+                Some(ComposeContext::Draft(draft_for_edit.clone())),
+            );
+        });
+        actions.append(&edit);
+
+        let delete = icon_button("user-trash-symbolic", "Delete this draft");
+        delete.set_label("Delete");
+        delete.set_use_underline(false);
+        let state_for_delete = state.clone();
+        let draft_id = message.id;
+        delete.connect_clicked(move |_| delete_local_message(&state_for_delete, draft_id));
+        actions.append(&delete);
+
+        let print = icon_button("printer-symbolic", "Print this draft (Ctrl+P)");
+        print.set_label("Print");
+        print.set_use_underline(false);
+        let state_for_print = state.clone();
+        let draft_for_print = message.clone();
+        print.connect_clicked(move |_| {
+            print::print_message(&state_for_print, &draft_for_print);
+        });
+        actions.append(&print);
+        content.append(&actions);
+    } else {
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.set_margin_top(20);
+        let reader_message_id = message.id;
+        for (label, icon) in [
+            ("Reply", "mail-reply-sender-symbolic"),
+            ("Reply all", "mail-reply-all-symbolic"),
+            ("Forward", "mail-forward-symbolic"),
+            ("Archive", "archive-symbolic"),
+            ("Delete", "user-trash-symbolic"),
+        ] {
+            let button = icon_button(icon, label);
+            button.set_label(label);
+            button.set_use_underline(false);
+            let state = state.clone();
+            let label_owned = label.to_string();
+            let message_for_compose = message.clone();
+            let action = match label {
+                "Archive" => Some("archive"),
+                "Delete" => Some("trash"),
+                _ => None,
+            };
+            button.connect_clicked(move |_| {
+                if let Some(action) = action {
+                    apply_message_action(&state, reader_message_id, action);
+                } else if label_owned == "Reply" {
+                    open_compose_with_context(
+                        state.clone(),
+                        Some(ComposeContext::Reply {
+                            message: message_for_compose.clone(),
+                            reply_all: false,
+                        }),
+                    );
+                } else if label_owned == "Reply all" {
+                    open_compose_with_context(
+                        state.clone(),
+                        Some(ComposeContext::Reply {
+                            message: message_for_compose.clone(),
+                            reply_all: true,
+                        }),
+                    );
+                } else if label_owned == "Forward" {
+                    open_compose_with_context(
+                        state.clone(),
+                        Some(ComposeContext::Forward(message_for_compose.clone())),
+                    );
+                } else {
+                    set_status(&state, &format!("{label_owned} ready"));
+                }
+            });
+            actions.append(&button);
+        }
+        let message_for_calendar = message.clone();
+        let state_for_calendar = state.clone();
+        let calendar = gtk::Button::with_label("Add to calendar");
+        calendar.set_has_frame(false);
+        calendar.connect_clicked(move |_| {
+            open_calendar_event_dialog(
+                state_for_calendar.clone(),
+                state_for_calendar.window.clone().upcast(),
+                Some(message_for_calendar.clone()),
+                false,
+                None,
+                None,
+                None,
+            )
+        });
+        // Secondary tools sit on their own row so the main actions never overflow.
+        let secondary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        secondary.set_margin_top(6);
+        secondary.append(&calendar);
+        let message_for_todo = message.clone();
+        let state_for_todo = state.clone();
+        let todo = gtk::Button::with_label("Create todo");
+        todo.set_has_frame(false);
+        todo.connect_clicked(move |_| {
+            open_todo_dialog(
+                state_for_todo.clone(),
+                state_for_todo.window.clone().upcast(),
+                Some(message_for_todo.clone()),
+                false,
+                None,
+            )
+        });
+        secondary.append(&todo);
+        let message_for_print = message.clone();
+        let state_for_print = state.clone();
+        let print = gtk::Button::with_label("Print");
+        print.set_has_frame(false);
+        print.set_tooltip_text(Some("Print this message (Ctrl+P)"));
+        print.connect_clicked(move |_| print::print_message(&state_for_print, &message_for_print));
+        secondary.append(&print);
+        extras::append_message_tools(&secondary, &content, state, message);
+        content.append(&actions);
+        content.append(&secondary);
+    }
+
+    let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
+    rule.set_margin_top(22);
+    rule.set_margin_bottom(24);
+    content.append(&rule);
+
+    if conversation.len() > 1 {
+        let conversation_label = gtk::Label::new(Some(&format!(
+            "Conversation · {} messages",
+            conversation.len()
+        )));
+        conversation_label.set_xalign(0.0);
+        conversation_label.add_css_class("mail-conversation-label");
+        conversation_label.set_margin_bottom(8);
+        content.append(&conversation_label);
+
+        for related in conversation
+            .iter()
+            .filter(|related| related.id != message.id)
+        {
+            let title = format!(
+                "{}  ·  {}",
+                related.sender_name,
+                format_message_datetime_with_format(
+                    &related.received_at,
+                    &state.preferences.borrow().date_time_format,
+                )
+            );
+            let expander = gtk::Expander::new(Some(&title));
+            expander.add_css_class("mail-conversation-expander");
+            expander.set_margin_bottom(8);
+            expander.set_expanded(false);
+            let older = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            older.set_margin_start(10);
+            older.set_margin_end(10);
+            older.set_margin_top(10);
+            older.set_margin_bottom(10);
+            append_message_content(&older, state, related);
+            expander.set_child(Some(&older));
+            content.append(&expander);
+        }
+    }
+    append_message_content(&content, state, message);
+}
+
+fn open_message_window(state: &Rc<AppState>, message: Message) {
+    let title_text = if message.subject.trim().is_empty() {
+        "Message".to_string()
+    } else {
+        message.subject.clone()
+    };
+    let window = adw::Window::builder()
+        .transient_for(&state.window)
+        .title(&title_text)
+        .default_width(900)
+        .default_height(760)
+        .build();
+    window.add_css_class("omarchy-mail-window");
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new(&title_text, "")));
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&header);
+
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    scroll.add_css_class("mail-reader");
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.add_css_class("mail-reader");
+    content.set_margin_start(34);
+    content.set_margin_end(34);
+    content.set_margin_top(30);
+    content.set_margin_bottom(34);
+    let conversation = conversation_messages(state, &message);
+    build_reader_content(&content, state, &message, &conversation);
+    scroll.set_child(Some(&content));
+    root.append(&scroll);
+    window.set_content(Some(&root));
+    window.present();
+}
+
 fn conversation_messages(state: &Rc<AppState>, selected: &Message) -> Vec<Message> {
     let identity = conversation_identity(selected);
     let mut messages = state
@@ -5230,7 +5468,12 @@ fn compare_received_newest(left: &Message, right: &Message) -> std::cmp::Orderin
     }
 }
 
-fn append_outbox_controls(content: &gtk::Box, state: &Rc<AppState>, send: &PendingSend) {
+fn append_outbox_controls(
+    content: &gtk::Box,
+    state: &Rc<AppState>,
+    message: &Message,
+    send: &PendingSend,
+) {
     let scheduled = mail::outbox::is_scheduled(send).then(|| {
         send.next_attempt_at
             .as_deref()
@@ -5313,6 +5556,12 @@ fn append_outbox_controls(content: &gtk::Box, state: &Rc<AppState>, send: &Pendi
     });
     actions.append(&retry);
     actions.append(&delete);
+    let print = gtk::Button::with_label("Print");
+    print.set_tooltip_text(Some("Print this message (Ctrl+P)"));
+    let state_for_print = state.clone();
+    let message_for_print = message.clone();
+    print.connect_clicked(move |_| print::print_message(&state_for_print, &message_for_print));
+    actions.append(&print);
     content.append(&actions);
 }
 
@@ -5490,11 +5739,21 @@ fn append_html_content(
         }
         false
     });
+    let state_for_print = Rc::downgrade(state);
+    let message_for_print = message.clone();
+    webview.connect_print(move |_, _| {
+        if let Some(state) = state_for_print.upgrade() {
+            print::print_message(&state, &message_for_print);
+        }
+        true
+    });
+    let palette = theme::ThemePalette::load();
     let prepared = crate::mail::mime::prepare_html_for_webview(
         body_html,
         &message.attachments,
         remote_allowed,
-        &theme::ThemePalette::load().foreground,
+        &palette.foreground,
+        Some(&palette.background),
     );
     webview.load_html(&prepared, Some("about:blank"));
     content.append(&webview);
@@ -9257,8 +9516,10 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
         initial_body,
         initial_body_html,
         initial_attachments,
+        initial_reply,
     ) = match context {
         Some(ComposeContext::Reply { message, reply_all }) => {
+            let reply = ReplyMetadata::for_reply(&message);
             let subject = if message.subject.to_lowercase().starts_with("re:") {
                 message.subject.clone()
             } else {
@@ -9289,6 +9550,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                 body,
                 None,
                 Vec::new(),
+                reply,
             )
         }
         Some(ComposeContext::Forward(message)) => {
@@ -9315,6 +9577,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                 body,
                 None,
                 Vec::new(),
+                ReplyMetadata::default(),
             )
         }
         Some(ComposeContext::Draft(message)) => {
@@ -9329,6 +9592,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                 message.body,
                 message.body_html,
                 message.attachments,
+                ReplyMetadata::default(),
             )
         }
         None => (
@@ -9341,6 +9605,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
             String::new(),
             None,
             Vec::new(),
+            ReplyMetadata::default(),
         ),
     };
     let compose_title = if initial_draft_id.is_some() {
@@ -9804,7 +10069,9 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     let account_selector_for_send = account_selector.clone();
     let attachments_for_send = attachment_paths.clone();
     let draft_id_for_send = draft_id.clone();
+    let reply_for_send = initial_reply;
     send.connect_clicked(move |button| {
+        let reply = reply_for_send.clone();
         let schedule = scheduled_at.take();
         let to_value = to.text().trim().to_string();
         if to_value.is_empty() {
@@ -9881,6 +10148,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                     body: body_value,
                     body_html,
                     attachments,
+                    reply,
                 },
                 send_at,
                 schedule.is_none().then_some(undo_seconds),
@@ -9911,8 +10179,12 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                     &body_value,
                     body_html.as_deref(),
                     &attachments,
+                    &reply,
                 ) {
-                    Ok(()) => Ok(SendDisposition::Sent),
+                    Ok(sent) => {
+                        mail::sync::complete_sent_message(&account, &database, &sent, &reply);
+                        Ok(SendDisposition::Sent)
+                    }
                     Err(error) => {
                         let error_text = error.to_string();
                         let retryable = error.is_retryable();
@@ -9926,6 +10198,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                             &body_value,
                             body_html.as_deref(),
                             &attachments,
+                            &reply,
                             &error_text,
                             retryable,
                         )
@@ -9953,6 +10226,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                             mail::outbox::remove_draft_files(draft_id);
                         });
                     }
+                    refresh_cached_view(&state);
                     set_status(&state, "Message sent");
                     window.close();
                 }
@@ -10482,6 +10756,8 @@ mod tests {
             load_more: gtk::Button::new(),
             message_offset: Cell::new(0),
             has_more_messages: Cell::new(false),
+            active_prints: RefCell::new(HashMap::new()),
+            print_generation: Cell::new(0),
             demo_mode: false,
         });
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -10499,6 +10775,7 @@ mod tests {
         let reader: gtk::Widget = state.reader.clone().upcast();
         assert!(find_label(&reader, "Unsubscribe"));
         assert!(find_label(&reader, "Snooze"));
+        assert!(find_label(&reader, "Print"));
         assert!(
             find_label(&reader, "Invitation: Quarterly review"),
             "invitation banner"
@@ -10723,6 +11000,8 @@ mod tests {
             load_more: gtk::Button::new(),
             message_offset: Cell::new(0),
             has_more_messages: Cell::new(false),
+            active_prints: RefCell::new(HashMap::new()),
+            print_generation: Cell::new(0),
             demo_mode: true,
         });
         let pane = build_middle_and_reader(state.clone(), &middle);

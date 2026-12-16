@@ -73,6 +73,64 @@ pub struct OutgoingAttachment {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteFlags {
+    pub uid: u32,
+    pub unread: bool,
+    pub starred: bool,
+    pub answered: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplyMetadata {
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Option<String>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<i64>,
+}
+
+impl ReplyMetadata {
+    /// Builds safe `In-Reply-To` and `References` headers from the message
+    /// being replied to, ignoring malformed or empty identifiers.
+    pub fn for_reply(original: &Message) -> Self {
+        let in_reply_to = original
+            .message_id
+            .as_deref()
+            .and_then(normalize_message_id);
+        let root = original
+            .thread_key
+            .as_deref()
+            .and_then(normalize_message_id);
+        let references = match (root, in_reply_to.as_deref()) {
+            (Some(root), Some(parent)) if root != parent => Some(format!("{root} {parent}")),
+            (Some(root), None) => Some(root),
+            _ => in_reply_to.clone(),
+        };
+        Self {
+            in_reply_to,
+            references,
+            reply_to_message_id: Some(original.id),
+        }
+    }
+}
+
+fn normalize_message_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let start = trimmed.find('<')?;
+    let end = trimmed[start..].find('>')? + start;
+    let candidate = &trimmed[start..=end];
+    if candidate.len() <= 2
+        || candidate
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingSend {
     pub id: i64,
@@ -90,6 +148,22 @@ pub struct PendingSend {
     pub retryable: bool,
     pub next_attempt_at: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Option<String>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<i64>,
+}
+
+impl PendingSend {
+    pub fn reply_metadata(&self) -> ReplyMetadata {
+        ReplyMetadata {
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+            reply_to_message_id: self.reply_to_message_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +235,8 @@ pub struct Message {
     pub received_at: String,
     pub unread: bool,
     pub starred: bool,
+    #[serde(default)]
+    pub answered: bool,
     pub has_attachments: bool,
     pub attachments: Vec<AttachmentInfo>,
     pub thread_size: u32,
@@ -226,6 +302,7 @@ impl Message {
                 received_at: "Today, 14:32".into(),
                 unread: true,
                 starred: true,
+                answered: false,
                 has_attachments: true,
                 attachments: Vec::new(),
                 thread_size: 2,
@@ -252,6 +329,7 @@ impl Message {
                 received_at: "Today, 11:08".into(),
                 unread: true,
                 starred: false,
+                answered: false,
                 has_attachments: false,
                 attachments: Vec::new(),
                 thread_size: 1,
@@ -276,6 +354,7 @@ impl Message {
                 received_at: "Yesterday".into(),
                 unread: false,
                 starred: false,
+                answered: false,
                 has_attachments: false,
                 attachments: Vec::new(),
                 thread_size: 3,
@@ -300,6 +379,7 @@ impl Message {
                 received_at: "Yesterday".into(),
                 unread: false,
                 starred: false,
+                answered: false,
                 has_attachments: true,
                 attachments: Vec::new(),
                 thread_size: 1,
@@ -324,6 +404,7 @@ impl Message {
                 received_at: "Monday".into(),
                 unread: false,
                 starred: false,
+                answered: false,
                 has_attachments: false,
                 attachments: Vec::new(),
                 thread_size: 1,
@@ -331,5 +412,33 @@ impl Message {
                 list_unsubscribe_one_click: false,
             },
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_reply_metadata_from_original_message_and_thread_root() {
+        let mut original = Message::demo_messages().remove(0);
+        original.id = 99;
+        original.message_id = Some("  <reply-2@example.com>\r\n".into());
+        original.thread_key = Some("<root-1@example.com>".into());
+
+        let meta = ReplyMetadata::for_reply(&original);
+        assert_eq!(meta.reply_to_message_id, Some(99));
+        assert_eq!(meta.in_reply_to.as_deref(), Some("<reply-2@example.com>"));
+        assert_eq!(
+            meta.references.as_deref(),
+            Some("<root-1@example.com> <reply-2@example.com>")
+        );
+
+        // Malformed values are ignored rather than emitted into headers.
+        original.message_id = Some("<bad\nid@example.com>".into());
+        original.thread_key = Some("not-a-message-id".into());
+        let sanitized = ReplyMetadata::for_reply(&original);
+        assert_eq!(sanitized.in_reply_to, None);
+        assert_eq!(sanitized.references, None);
     }
 }

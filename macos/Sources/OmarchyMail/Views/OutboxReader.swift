@@ -27,6 +27,10 @@ struct OutboxReader: View {
                         Button(send.scheduled == true ? "Send Now" : "Retry Now") { Task { await sendNow(send) } }
                             .buttonStyle(.borderedProminent)
                         Button("Edit") { Task { await edit(send) } }
+                        Button { Task { await model.printMessage(id: summary.id) } } label: {
+                            Label("Print", systemImage: "printer")
+                        }
+                        .help("Print (⌘P)")
                         Button("Discard…", role: .destructive) { confirmDiscard = true }
                     }
                     .disabled(working)

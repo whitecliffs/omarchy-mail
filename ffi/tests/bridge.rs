@@ -61,6 +61,13 @@ fn bridge_round_trips_mail_planner_and_settings() {
     )
     .as_i64()
     .unwrap();
+    let draft_print = ok(json!({"command": "message.print_html", "id": draft}));
+    assert_eq!(draft_print["job_title"], "Plan");
+    let draft_html = draft_print["html"].as_str().unwrap();
+    assert!(draft_html.contains("Plan"));
+    assert!(draft_html.contains("bob@example.com"));
+    assert!(draft_html.contains("<p><b>Hi</b></p>"));
+
     ok(
         json!({"command": "drafts.save", "id": draft, "to": "ann@example.com", "subject": "Plan v2", "body": "Hi"}),
     );
@@ -79,6 +86,78 @@ fn bridge_round_trips_mail_planner_and_settings() {
         ok(json!({"command": "messages.page", "folder": "Drafts"})),
         json!([])
     );
+
+    // Outbox messages (negative IDs) can also be prepared for printing.
+    let account_id = ok(json!({
+        "command": "accounts.save",
+        "account": omarchy_mail_core::models::Account::new("jim@example.com", "Jim Clarke"),
+    }))
+    .as_i64()
+    .unwrap();
+    let send_id = ok(json!({
+        "command": "send.queue",
+        "account_id": account_id,
+        "to": "ann@example.com",
+        "cc": "bob@example.com",
+        "subject": "Queued Note",
+        "body": "See you soon.",
+        "send_at": "2099-01-01T10:00:00Z",
+    }))
+    .as_i64()
+    .unwrap();
+    let outbox_print = ok(json!({
+        "command": "message.print_html",
+        "id": -send_id,
+        "outbox": true,
+        "date_text": "Fri, 1 Jan 2099 at 10:00",
+    }));
+    assert_eq!(outbox_print["job_title"], "Queued Note");
+    let outbox_html = outbox_print["html"].as_str().unwrap();
+    assert!(outbox_html.contains("Queued Note"));
+    assert!(outbox_html.contains("Jim Clarke &lt;jim@example.com&gt;"));
+    assert!(outbox_html.contains("ann@example.com"));
+    assert!(outbox_html.contains("bob@example.com"));
+    assert!(outbox_html.contains("See you soon."));
+    assert_eq!(
+        ok(json!({"command": "message.print_html", "id": -send_id}))["job_title"],
+        "Queued Note"
+    );
+    ok(json!({"command": "outbox.discard", "id": send_id}));
+
+    // Reply metadata is derived from the original message when replying via send.queue.
+    let mut orig = omarchy_mail_core::models::Message::demo_messages().remove(0);
+    orig.id = 9001;
+    orig.account_id = Some(account_id);
+    orig.message_id = Some("<orig-msg@example.com>".into());
+    orig.thread_key = Some("<root-msg@example.com>".into());
+    let db = omarchy_mail_core::database::Database::open_default().unwrap();
+    db.upsert_messages(&[orig]).unwrap();
+    let reply_send_id = ok(json!({
+        "command": "send.queue",
+        "account_id": account_id,
+        "to": "jane@example.com",
+        "subject": "Re: Garden",
+        "body": "Sounds lovely.",
+        "reply_to_message_id": 9001,
+        "send_at": "2099-01-01T10:00:00Z",
+    }))
+    .as_i64()
+    .unwrap();
+    let outbox = ok(json!({"command": "outbox.list"}));
+    let queued = outbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == reply_send_id)
+        .expect("queued reply in outbox");
+    assert_eq!(queued["reply_to_message_id"], 9001);
+    assert_eq!(queued["in_reply_to"], "<orig-msg@example.com>");
+    assert_eq!(
+        queued["references"],
+        "<root-msg@example.com> <orig-msg@example.com>"
+    );
+    ok(json!({"command": "outbox.discard", "id": reply_send_id}));
+    ok(json!({"command": "accounts.delete", "id": account_id}));
 
     // Folder changes are validated before any network access.
     let missing = call_json(r#"{"command":"folders.create","account_id":99,"name":"x"}"#);
@@ -99,6 +178,10 @@ fn bridge_round_trips_mail_planner_and_settings() {
     );
     assert_eq!(
         call_json(r#"{"command":"message.get"}"#)["error"],
+        "missing id"
+    );
+    assert_eq!(
+        call_json(r#"{"command":"message.print_html"}"#)["error"],
         "missing id"
     );
 }

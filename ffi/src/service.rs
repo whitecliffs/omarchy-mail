@@ -6,7 +6,7 @@ use omarchy_mail_core::{
     backup,
     database::Database,
     mail,
-    models::{Account, CalendarEvent, Message, TodoItem},
+    models::{Account, AttachmentInfo, CalendarEvent, Message, ReplyMetadata, TodoItem},
     planner, preferences,
 };
 use serde_json::{Value, json};
@@ -119,6 +119,70 @@ fn account(database: &Database, id: i64) -> Result<Account> {
         .into_iter()
         .find(|account| account.id == Some(id))
         .ok_or_else(|| "That account no longer exists.".to_string())
+}
+
+fn load_outbox_message(database: &Database, send_id: i64, ui_id: i64) -> Result<Option<Message>> {
+    let Some(send) = database
+        .pending_sends(None)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|send| send.id == send_id)
+    else {
+        return Ok(None);
+    };
+    let sender = account(database, send.account_id).ok();
+    let mut recipients = send.to.clone();
+    if !send.cc.is_empty() {
+        recipients.push_str(&format!("\nCc: {}", send.cc.join(", ")));
+    }
+    if !send.bcc.is_empty() {
+        recipients.push_str(&format!("\nBcc: {}", send.bcc.join(", ")));
+    }
+    let attachments = send
+        .attachments
+        .iter()
+        .map(|attachment| AttachmentInfo {
+            filename: attachment.filename.clone(),
+            content_type: "application/octet-stream".into(),
+            size: std::fs::metadata(&attachment.path)
+                .map(|metadata| metadata.len())
+                .unwrap_or_default(),
+            cache_path: attachment.path.clone(),
+            content_id: None,
+        })
+        .collect::<Vec<_>>();
+    Ok(Some(Message {
+        id: ui_id,
+        account_id: Some(send.account_id),
+        folder: "Outbox".into(),
+        remote_uid: None,
+        uidvalidity: None,
+        message_id: None,
+        thread_key: Some(format!("outbox:{send_id}")),
+        sender_name: sender
+            .as_ref()
+            .map(|a| a.display_name.clone())
+            .unwrap_or_default(),
+        sender_email: sender.map(|a| a.email).unwrap_or_default(),
+        recipients,
+        subject: if send.subject.trim().is_empty() {
+            "(no subject)".into()
+        } else {
+            send.subject
+        },
+        preview: String::new(),
+        body: send.body,
+        body_html: send.body_html,
+        received_at: send.created_at,
+        unread: false,
+        starred: false,
+        answered: false,
+        has_attachments: !attachments.is_empty(),
+        attachments,
+        thread_size: 1,
+        list_unsubscribe: None,
+        list_unsubscribe_one_click: false,
+    }))
 }
 
 pub fn call(request: Value) -> Result<Value> {
@@ -399,9 +463,47 @@ pub fn call(request: Value) -> Result<Value> {
                 .body_html
                 .as_deref()
                 .ok_or("This message has no HTML part.")?;
+            let background = request.get("background").and_then(Value::as_str);
             Ok(json!({
-                "html": mail::mime::prepare_html_for_webview(html, &message.attachments, allow, foreground),
+                "html": mail::mime::prepare_html_for_webview(html, &message.attachments, allow, foreground, background),
                 "has_remote_images": !mail::mime::remote_image_urls(html).is_empty(),
+            }))
+        }
+        "message.print_html" => {
+            let database = database()?;
+            let id = arg_i64(&request, "id")?;
+            let outbox = request
+                .get("outbox")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let allow = request
+                .get("allow_remote")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let date_text = request
+                .get("date_text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let message = if outbox {
+                let send_id = if id < 0 {
+                    id.checked_neg().ok_or("Message not found.")?
+                } else {
+                    id
+                };
+                load_outbox_message(&database, send_id, -send_id)?
+                    .ok_or("That message has already been sent.")?
+            } else if let Some(message) = database.message(id).map_err(|e| e.to_string())? {
+                message
+            } else if id < 0 {
+                let send_id = id.checked_neg().ok_or("Message not found.")?;
+                load_outbox_message(&database, send_id, id)?
+                    .ok_or("That message is no longer cached.")?
+            } else {
+                return Err("That message is no longer cached.".into());
+            };
+            Ok(json!({
+                "html": mail::mime::prepare_message_for_print(&message, allow, date_text),
+                "job_title": mail::mime::print_job_title(&message.subject),
             }))
         }
         "message.flag" => {
@@ -469,7 +571,12 @@ pub fn call(request: Value) -> Result<Value> {
                 .account_id
                 .ok_or("This message is not linked to an account.")?;
             let undone = database
-                .undo_pending_move(account_id, id, arg_str(&request, "source")?, &message.folder)
+                .undo_pending_move(
+                    account_id,
+                    id,
+                    arg_str(&request, "source")?,
+                    &message.folder,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(json!(undone))
         }
@@ -873,6 +980,26 @@ pub fn call(request: Value) -> Result<Value> {
                     .with_timezone(&Utc),
                 None => Utc::now(),
             };
+            let reply_to_message_id = request.get("reply_to_message_id").and_then(Value::as_i64);
+            let mut reply = if let Some(orig_id) = reply_to_message_id {
+                database
+                    .message(orig_id)
+                    .ok()
+                    .flatten()
+                    .map(|message| ReplyMetadata::for_reply(&message))
+                    .unwrap_or(ReplyMetadata {
+                        reply_to_message_id: Some(orig_id),
+                        ..Default::default()
+                    })
+            } else {
+                ReplyMetadata::default()
+            };
+            if let Some(in_reply_to) = request.get("in_reply_to").and_then(Value::as_str) {
+                reply.in_reply_to = Some(in_reply_to.to_string());
+            }
+            if let Some(references) = request.get("references").and_then(Value::as_str) {
+                reply.references = Some(references.to_string());
+            }
             let id = mail::outbox::queue_send_at(
                 &database,
                 account_id,
@@ -883,6 +1010,7 @@ pub fn call(request: Value) -> Result<Value> {
                 request.get("body").and_then(Value::as_str).unwrap_or(""),
                 request.get("body_html").and_then(Value::as_str),
                 &attachments,
+                &reply,
                 send_at,
             )
             .map_err(|e| e.to_string())?;

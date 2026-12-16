@@ -1,7 +1,8 @@
 use crate::database::Database;
 use crate::mail::{credentials, imap, outbox, smtp};
-use crate::models::{Account, MailFolder, Message};
+use crate::models::{Account, MailFolder, Message, ReplyMetadata};
 use chrono::{Duration as ChronoDuration, Utc};
+use serde_json::json;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -343,7 +344,8 @@ fn retry_pending_sends(account: &Account, database: &Database) -> OutboxReport {
 
     for send in sends {
         match smtp::send_pending_with_auth(account, &auth, &send) {
-            Ok(()) => {
+            Ok(sent) => {
+                let reply = send.reply_metadata();
                 let result = database
                     .mark_pending_send_sent(send.id)
                     .and_then(|_| database.delete_pending_send(send.id));
@@ -351,6 +353,7 @@ fn retry_pending_sends(account: &Account, database: &Database) -> OutboxReport {
                     Ok(()) => {
                         outbox::remove_staged_files(&send);
                         report.sent += 1;
+                        complete_sent_message(account, database, &sent, &reply);
                     }
                     Err(error) => {
                         report.error = Some(format!(
@@ -557,6 +560,159 @@ fn append_error(errors: &mut Option<String>, error: impl ToString) {
     }
 }
 
+/// Runs after a message is handed off to SMTP: records a copy in the IMAP Sent
+/// folder when needed, marks the original message `\Answered` on replies, and
+/// refreshes the local Sent cache so the sent message is visible right away.
+pub fn complete_sent_message(
+    account: &Account,
+    database: &Database,
+    sent: &smtp::SentMessage,
+    reply: &ReplyMetadata,
+) {
+    let orig = reply.reply_to_message_id.and_then(|orig_id| {
+        let _ = database.set_answered(orig_id, true);
+        database.message(orig_id).ok().flatten()
+    });
+    let folders = database.load_folders().unwrap_or_default();
+    let sent_remote = account
+        .id
+        .and_then(|account_id| {
+            folders
+                .iter()
+                .find(|folder| {
+                    folder.account_id == account_id && folder.kind.eq_ignore_ascii_case("sent")
+                })
+                .or_else(|| {
+                    folders.iter().find(|folder| {
+                        folder.account_id == account_id && folder.name.eq_ignore_ascii_case("Sent")
+                    })
+                })
+                .map(|folder| folder.remote_name.clone())
+        })
+        .unwrap_or_else(|| "Sent".into());
+    let reply_target = orig.as_ref().and_then(|message| {
+        let remote_uid = message.remote_uid?;
+        let remote_folder = imap::remote_name_for(&folders, account.id, &message.folder)?;
+        Some(imap::ReplyTarget {
+            remote_folder,
+            remote_uid,
+            uidvalidity: message.uidvalidity,
+        })
+    });
+
+    match load_imap_auth(account) {
+        Ok(imap_auth) => {
+            let append_sent = (!imap::smtp_server_auto_saves(&account.outgoing.hostname))
+                .then_some((
+                    sent_remote.as_str(),
+                    sent.raw.as_slice(),
+                    sent.message_id.as_str(),
+                ));
+            match imap::record_sent_message(account, &imap_auth, append_sent, reply_target.as_ref())
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(orig) = orig.as_ref() {
+                        queue_answered_action(database, account.id, orig);
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "omarchy-mail: sent via SMTP but post-send IMAP update failed for {}: {error}",
+                        account.email
+                    );
+                    if reply_target.is_some()
+                        && let Some(orig) = orig.as_ref()
+                    {
+                        queue_answered_action(database, account.id, orig);
+                    }
+                }
+            }
+            if let Err(error) =
+                sync_folder_once(account, &imap_auth, database, &sent_remote, "Sent", 100)
+            {
+                eprintln!(
+                    "omarchy-mail: sent via SMTP but Sent sync failed for {}: {error}",
+                    account.email
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "omarchy-mail: sent via SMTP but could not load IMAP credentials for {}: {error}",
+                account.email
+            );
+            if reply_target.is_some()
+                && let Some(orig) = orig.as_ref()
+            {
+                queue_answered_action(database, account.id, orig);
+            }
+        }
+    }
+}
+
+fn queue_answered_action(database: &Database, account_id: Option<i64>, orig: &Message) {
+    let payload = json!({
+        "value": true,
+        "folder": orig.folder,
+    })
+    .to_string();
+    let _ = database.queue_action(account_id, Some(orig.id), "answered", &payload);
+}
+
+fn sync_folder_once(
+    account: &Account,
+    auth: &credentials::AuthMaterial,
+    database: &Database,
+    remote_name: &str,
+    local_name: &str,
+    limit: usize,
+) -> Result<(usize, usize, usize), String> {
+    let known = database
+        .known_remote_uids(account.id, local_name)
+        .unwrap_or_default();
+    let mut snapshot = None;
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match imap::sync_folder(account, auth, remote_name, local_name, limit, &known) {
+            Ok(result) => {
+                snapshot = Some(result);
+                break;
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                if attempt < 2 {
+                    thread::sleep(Duration::from_secs(1 << attempt));
+                }
+            }
+        }
+    }
+    let snapshot =
+        snapshot.ok_or_else(|| last_error.unwrap_or_else(|| "unknown folder error".into()))?;
+    let fetched = snapshot.messages.len();
+    let skipped_messages = snapshot.skipped_messages;
+    let new_messages = database
+        .save_sync(
+            &snapshot.messages,
+            account.id,
+            local_name,
+            snapshot.uidvalidity,
+            &snapshot.flags,
+        )
+        .map_err(|error| error.to_string())?;
+    if let Some(account_id) = account.id {
+        if let Some(uidvalidity) = snapshot.uidvalidity {
+            database
+                .reconcile_folder(account_id, local_name, uidvalidity, &snapshot.all_uids)
+                .map_err(|error| error.to_string())?;
+        }
+        database
+            .reapply_pending_actions(account_id)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok((fetched, new_messages, skipped_messages))
+}
+
 fn sync_standard_folders(
     account: &Account,
     auth: &credentials::AuthMaterial,
@@ -582,67 +738,20 @@ fn sync_standard_folders(
     let mut skipped_total = 0;
     let mut errors = Vec::new();
     for folder in standard {
-        let known = database
-            .known_remote_uids(Some(account_id), &folder.name)
-            .unwrap_or_default();
-        let mut snapshot = None;
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match imap::sync_folder(
-                account,
-                auth,
-                &folder.remote_name,
-                &folder.name,
-                100,
-                &known,
-            ) {
-                Ok(result) => {
-                    snapshot = Some(result);
-                    break;
-                }
-                Err(error) => {
-                    last_error = Some(error.to_string());
-                    if attempt < 2 {
-                        thread::sleep(Duration::from_secs(1 << attempt));
-                    }
-                }
+        match sync_folder_once(
+            account,
+            auth,
+            database,
+            &folder.remote_name,
+            &folder.name,
+            100,
+        ) {
+            Ok((fetched, new_messages, skipped_messages)) => {
+                fetched_total += fetched;
+                new_total += new_messages;
+                skipped_total += skipped_messages;
             }
-        }
-        match snapshot {
-            Some(snapshot) => {
-                fetched_total += snapshot.messages.len();
-                skipped_total += snapshot.skipped_messages;
-                match database.save_sync(
-                    &snapshot.messages,
-                    Some(account_id),
-                    &folder.name,
-                    snapshot.uidvalidity,
-                    &snapshot.flags,
-                ) {
-                    Ok(new_messages) => {
-                        new_total += new_messages;
-                        if let Err(error) = database.reapply_pending_actions(account_id) {
-                            errors.push(format!("{}: {error}", folder.name));
-                        }
-                        if let Some(uidvalidity) = snapshot.uidvalidity
-                            && let Err(error) = database.reconcile_folder(
-                                account_id,
-                                &folder.name,
-                                uidvalidity,
-                                &snapshot.all_uids,
-                            )
-                        {
-                            errors.push(format!("{}: {error}", folder.name));
-                        }
-                    }
-                    Err(error) => errors.push(format!("{}: {error}", folder.name)),
-                }
-            }
-            None => errors.push(format!(
-                "{}: {}",
-                folder.name,
-                last_error.unwrap_or_else(|| "unknown folder error".into())
-            )),
+            Err(error) => errors.push(format!("{}: {error}", folder.name)),
         }
     }
     if errors.is_empty() {
@@ -697,86 +806,24 @@ pub fn spawn_folder_sync(
     thread::spawn(move || {
         let report = match load_imap_auth(&account) {
             Ok(auth) => {
-                let mut snapshot = None;
-                let mut last_error = None;
-                let known = database
-                    .known_remote_uids(account.id, &local_name)
-                    .unwrap_or_default();
-                for attempt in 0..3 {
-                    match imap::sync_folder(&account, &auth, &remote_name, &local_name, 250, &known)
-                    {
-                        Ok(result) => {
-                            snapshot = Some(result);
-                            break;
-                        }
-                        Err(error) => {
-                            last_error = Some(error.to_string());
-                            if attempt < 2 {
-                                thread::sleep(Duration::from_secs(1 << attempt));
-                            }
-                        }
-                    }
-                }
-                match snapshot {
-                    Some(snapshot) => {
-                        let fetched = snapshot.messages.len();
-                        let skipped_messages = snapshot.skipped_messages;
-                        match database.save_sync(
-                            &snapshot.messages,
-                            account.id,
-                            &local_name,
-                            snapshot.uidvalidity,
-                            &snapshot.flags,
-                        ) {
-                            Ok(new_messages) => {
-                                let mut error = snapshot
-                                    .uidvalidity
-                                    .and_then(|uidvalidity| {
-                                        database
-                                            .reconcile_folder(
-                                                account.id?,
-                                                &local_name,
-                                                uidvalidity,
-                                                &snapshot.all_uids,
-                                            )
-                                            .err()
-                                    })
-                                    .map(|error| error.to_string());
-                                if let Some(account_id) = account.id
-                                    && let Err(reapply_error) =
-                                        database.reapply_pending_actions(account_id)
-                                {
-                                    append_error(&mut error, reapply_error);
-                                }
-                                FolderSyncReport {
-                                    account_id: account.id,
-                                    email: account.email,
-                                    folder: local_name,
-                                    fetched,
-                                    new_messages,
-                                    skipped_messages,
-                                    error,
-                                }
-                            }
-                            Err(error) => FolderSyncReport {
-                                account_id: account.id,
-                                email: account.email,
-                                folder: local_name,
-                                fetched,
-                                new_messages: 0,
-                                skipped_messages,
-                                error: Some(error.to_string()),
-                            },
-                        }
-                    }
-                    None => FolderSyncReport {
+                match sync_folder_once(&account, &auth, &database, &remote_name, &local_name, 250) {
+                    Ok((fetched, new_messages, skipped_messages)) => FolderSyncReport {
+                        account_id: account.id,
+                        email: account.email,
+                        folder: local_name,
+                        fetched,
+                        new_messages,
+                        skipped_messages,
+                        error: None,
+                    },
+                    Err(error) => FolderSyncReport {
                         account_id: account.id,
                         email: account.email,
                         folder: local_name,
                         fetched: 0,
                         new_messages: 0,
                         skipped_messages: 0,
-                        error: last_error,
+                        error: Some(error),
                     },
                 }
             }

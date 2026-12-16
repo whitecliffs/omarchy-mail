@@ -1,6 +1,6 @@
 use crate::models::{
     Account, AttachmentInfo, CalendarChange, CalendarEvent, MailFolder, Message,
-    OutgoingAttachment, PendingAction, PendingSend, ServerConfig, TodoItem,
+    OutgoingAttachment, PendingAction, PendingSend, RemoteFlags, ServerConfig, TodoItem,
 };
 use crate::security;
 use chrono::Utc;
@@ -70,7 +70,7 @@ pub struct MessageFilter {
 
 /// Highest schema version `migrate` produces. Backups record it so a newer
 /// backup is never restored into an older app.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -264,6 +264,23 @@ impl Database {
             transaction.execute("UPDATE schema_version SET version = 10", [])?;
             transaction.commit()?;
         }
+        if version < 11 {
+            add_column_if_missing(
+                &connection,
+                "messages",
+                "answered",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            add_column_if_missing(&connection, "pending_sends", "in_reply_to", "TEXT")?;
+            add_column_if_missing(&connection, "pending_sends", "references_header", "TEXT")?;
+            add_column_if_missing(
+                &connection,
+                "pending_sends",
+                "reply_to_message_id",
+                "INTEGER",
+            )?;
+            connection.execute("UPDATE schema_version SET version = 11", [])?;
+        }
         Ok(())
     }
 
@@ -380,9 +397,17 @@ impl Database {
 
     pub fn load_folders(&self) -> Result<Vec<MailFolder>> {
         let connection = self.connection()?;
+        // Derive unread counts from the cached messages so local actions
+        // (reading, deleting, moving and snoozing) update every platform's
+        // folder badges immediately, without waiting for the next IMAP sync.
         let mut statement = connection.prepare(
-            "SELECT account_id, name, remote_name, kind, unread_count
-             FROM folders ORDER BY account_id, name",
+            "SELECT f.account_id, f.name, f.remote_name, f.kind,
+                    (SELECT COUNT(*) FROM messages m
+                     WHERE m.account_id = f.account_id
+                       AND m.folder = f.name COLLATE NOCASE
+                       AND m.unread = 1
+                       AND m.id NOT IN (SELECT message_id FROM snoozed_messages))
+             FROM folders f ORDER BY f.account_id, f.name",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(MailFolder {
@@ -618,7 +643,7 @@ impl Database {
                 inserted += 1;
             }
             transaction.execute(
-                "INSERT INTO messages(id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html, received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click)\n                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)\n                 ON CONFLICT(id) DO UPDATE SET\n                     message_id=excluded.message_id, thread_key=excluded.thread_key,\n                     sender_name=excluded.sender_name, sender_email=excluded.sender_email,\n                     recipients=excluded.recipients, subject=excluded.subject, preview=excluded.preview,\n                     body=excluded.body, body_html=excluded.body_html, received_at=excluded.received_at,\n                     unread=excluded.unread, starred=excluded.starred,\n                     has_attachments=excluded.has_attachments, thread_size=excluded.thread_size,\n                     attachments_json=excluded.attachments_json,
+                "INSERT INTO messages(id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html, received_at, unread, starred, answered, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click)\n                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)\n                 ON CONFLICT(id) DO UPDATE SET\n                     message_id=excluded.message_id, thread_key=excluded.thread_key,\n                     sender_name=excluded.sender_name, sender_email=excluded.sender_email,\n                     recipients=excluded.recipients, subject=excluded.subject, preview=excluded.preview,\n                     body=excluded.body, body_html=excluded.body_html, received_at=excluded.received_at,\n                     unread=excluded.unread, starred=excluded.starred, answered=excluded.answered,\n                     has_attachments=excluded.has_attachments, thread_size=excluded.thread_size,\n                     attachments_json=excluded.attachments_json,
                      list_unsubscribe=excluded.list_unsubscribe,
                      list_unsubscribe_one_click=excluded.list_unsubscribe_one_click",
                 params![
@@ -639,6 +664,7 @@ impl Database {
                     message.received_at,
                     message.unread as i64,
                     message.starred as i64,
+                    message.answered as i64,
                     message.has_attachments as i64,
                     message.thread_size,
                     serde_json::to_string(&message.attachments)
@@ -670,7 +696,7 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Stores a sync result: new messages plus the server's read/starred
+    /// Stores a sync result: new messages plus the server's read/starred/answered
     /// state for messages already here. Returns how many were new.
     pub fn save_sync(
         &self,
@@ -678,7 +704,7 @@ impl Database {
         account_id: Option<i64>,
         folder: &str,
         uidvalidity: Option<u32>,
-        flags: &[(u32, bool, bool)],
+        flags: &[RemoteFlags],
     ) -> Result<usize> {
         if let Some(uidvalidity) = uidvalidity
             && !flags.is_empty()
@@ -686,18 +712,19 @@ impl Database {
             let mut connection = self.connection()?;
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for (uid, unread, starred) in flags {
+            for flag in flags {
                 // Only touch rows that changed, so the search index is left alone.
                 transaction.execute(
-                    "UPDATE messages SET unread = ?1, starred = ?2
-                     WHERE account_id IS ?3 AND folder = ?4 AND remote_uid = ?5 AND uidvalidity = ?6
-                       AND (unread != ?1 OR starred != ?2)",
+                    "UPDATE messages SET unread = ?1, starred = ?2, answered = ?3
+                     WHERE account_id IS ?4 AND folder = ?5 AND remote_uid = ?6 AND uidvalidity = ?7
+                       AND (unread != ?1 OR starred != ?2 OR answered != ?3)",
                     params![
-                        *unread as i64,
-                        *starred as i64,
+                        flag.unread as i64,
+                        flag.starred as i64,
+                        flag.answered as i64,
                         account_id,
                         folder,
-                        uid,
+                        flag.uid,
                         uidvalidity
                     ],
                 )?;
@@ -764,7 +791,7 @@ impl Database {
     ) -> Result<Vec<Message>> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html,\n                    received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click\n             FROM messages\n             WHERE (?1 IS NULL OR account_id = ?1)\n               AND ((?2 IS NULL OR folder = ?2) OR (?2 = 'Snoozed' AND id IN (SELECT message_id FROM snoozed_messages)))\n               AND (?3 = 0 OR starred = 1)\n               AND (?6 = 0 OR unread = 1)\n               AND (?7 = 0 OR has_attachments = 1)\n               AND (?2 = 'Snoozed' OR id NOT IN (SELECT message_id FROM snoozed_messages))\n             ORDER BY received_at DESC, id DESC\n             LIMIT ?4 OFFSET ?5",
+            "SELECT id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html,\n                    received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click, answered\n             FROM messages\n             WHERE (?1 IS NULL OR account_id = ?1)\n               AND ((?2 IS NULL OR folder = ?2) OR (?2 = 'Snoozed' AND id IN (SELECT message_id FROM snoozed_messages)))\n               AND (?3 = 0 OR starred = 1)\n               AND (?6 = 0 OR unread = 1)\n               AND (?7 = 0 OR has_attachments = 1)\n               AND (?2 = 'Snoozed' OR id NOT IN (SELECT message_id FROM snoozed_messages))\n             ORDER BY received_at DESC, id DESC\n             LIMIT ?4 OFFSET ?5",
         )?;
         let rows = statement.query_map(
             params![
@@ -787,7 +814,7 @@ impl Database {
         Ok(connection
             .query_row(
                 "SELECT id, account_id, folder, remote_uid, uidvalidity, message_id, thread_key, sender_name, sender_email, recipients, subject, preview, body, body_html,
-                        received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click
+                        received_at, unread, starred, has_attachments, thread_size, attachments_json, list_unsubscribe, list_unsubscribe_one_click, answered
                  FROM messages WHERE id = ?1",
                 [message_id],
                 message_from_row,
@@ -811,7 +838,7 @@ impl Database {
         }
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT m.id, m.account_id, m.folder, m.remote_uid, m.uidvalidity, m.message_id, m.thread_key, m.sender_name, m.sender_email, m.recipients, m.subject,\n                    m.preview, m.body, m.body_html, m.received_at, m.unread, m.starred, m.has_attachments, m.thread_size, m.attachments_json, m.list_unsubscribe, m.list_unsubscribe_one_click\n             FROM message_search s JOIN messages m ON m.id = s.rowid\n             WHERE message_search MATCH ?1\n             ORDER BY m.received_at DESC, m.id DESC\n             LIMIT ?2 OFFSET ?3",
+            "SELECT m.id, m.account_id, m.folder, m.remote_uid, m.uidvalidity, m.message_id, m.thread_key, m.sender_name, m.sender_email, m.recipients, m.subject,\n                    m.preview, m.body, m.body_html, m.received_at, m.unread, m.starred, m.has_attachments, m.thread_size, m.attachments_json, m.list_unsubscribe, m.list_unsubscribe_one_click, m.answered\n             FROM message_search s JOIN messages m ON m.id = s.rowid\n             WHERE message_search MATCH ?1\n             ORDER BY m.received_at DESC, m.id DESC\n             LIMIT ?2 OFFSET ?3",
         )?;
         let rows = statement.query_map(
             params![
@@ -839,6 +866,15 @@ impl Database {
         connection.execute(
             "UPDATE messages SET starred = ?1 WHERE id = ?2",
             params![starred as i64, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_answered(&self, message_id: i64, answered: bool) -> Result<()> {
+        let connection = self.connection()?;
+        connection.execute(
+            "UPDATE messages SET answered = ?1 WHERE id = ?2",
+            params![answered as i64, message_id],
         )?;
         Ok(())
     }
@@ -1793,8 +1829,8 @@ impl Database {
         let attachments_json = serde_json::to_string(&send.attachments)
             .map_err(|error| DatabaseError::InvalidValue(error.to_string()))?;
         connection.execute(
-            "INSERT INTO pending_sends(account_id, to_recipients, cc_json, bcc_json, subject, body, body_html, attachments_json, created_at, attempts, retryable, next_attempt_at, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO pending_sends(account_id, to_recipients, cc_json, bcc_json, subject, body, body_html, attachments_json, created_at, attempts, retryable, next_attempt_at, last_error, in_reply_to, references_header, reply_to_message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 send.account_id,
                 send.to,
@@ -1809,6 +1845,9 @@ impl Database {
                 send.retryable as i64,
                 send.next_attempt_at,
                 send.last_error,
+                send.in_reply_to,
+                send.references,
+                send.reply_to_message_id,
             ],
         )?;
         Ok(connection.last_insert_rowid())
@@ -1818,7 +1857,8 @@ impl Database {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT id, account_id, to_recipients, cc_json, bcc_json, subject, body,
-                    body_html, attachments_json, created_at, attempts, retryable, next_attempt_at, last_error
+                    body_html, attachments_json, created_at, attempts, retryable, next_attempt_at, last_error,
+                    in_reply_to, references_header, reply_to_message_id
              FROM pending_sends
              WHERE sent = 0 AND (?1 IS NULL OR account_id = ?1)
              ORDER BY created_at, id",
@@ -1832,7 +1872,8 @@ impl Database {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT id, account_id, to_recipients, cc_json, bcc_json, subject, body,
-                    body_html, attachments_json, created_at, attempts, retryable, next_attempt_at, last_error
+                    body_html, attachments_json, created_at, attempts, retryable, next_attempt_at, last_error,
+                    in_reply_to, references_header, reply_to_message_id
              FROM pending_sends
              WHERE sent = 0 AND account_id = ?1 AND retryable = 1
                AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)
@@ -1931,6 +1972,10 @@ impl Database {
                     "UPDATE messages SET starred = ?1 WHERE id = ?2",
                     params![value as i64, message_id],
                 )?,
+                "answered" => connection.execute(
+                    "UPDATE messages SET answered = ?1 WHERE id = ?2",
+                    params![value as i64, message_id],
+                )?,
                 _ => 0,
             };
             changed += updated;
@@ -2023,6 +2068,26 @@ impl Database {
     }
 }
 
+fn add_column_if_missing(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        connection.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn fts_query(query: &str) -> String {
     query
         .split_whitespace()
@@ -2058,6 +2123,7 @@ fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         received_at: row.get(14)?,
         unread: row.get::<_, i64>(15)? != 0,
         starred: row.get::<_, i64>(16)? != 0,
+        answered: row.get::<_, i64>(22)? != 0,
         has_attachments: row.get::<_, i64>(17)? != 0,
         attachments,
         thread_size: row.get(18)?,
@@ -2100,6 +2166,9 @@ fn pending_send_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingSen
         retryable: row.get::<_, i64>(11)? != 0,
         next_attempt_at: row.get(12)?,
         last_error: row.get(13)?,
+        in_reply_to: row.get(14)?,
+        references: row.get(15)?,
+        reply_to_message_id: row.get(16)?,
     })
 }
 
@@ -2828,6 +2897,78 @@ mod tests {
             )
             .expect("outbox html migration");
         assert_eq!(outbox_html_column, "body_html");
+        let answered_column: String = connection
+            .query_row(
+                "SELECT name FROM pragma_table_info('messages') WHERE name = 'answered'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("answered migration");
+        assert_eq!(answered_column, "answered");
+        for column in ["in_reply_to", "references_header", "reply_to_message_id"] {
+            let found: String = connection
+                .query_row(
+                    "SELECT name FROM pragma_table_info('pending_sends') WHERE name = ?1",
+                    [column],
+                    |row| row.get(0),
+                )
+                .expect("reply column migration");
+            assert_eq!(found, column);
+        }
+    }
+
+    #[test]
+    fn migrates_v10_database_to_v11_with_answered_and_reply_columns() {
+        let directory = tempdir().expect("temp directory");
+        let path = directory.path().join("mail.db");
+        let connection = Connection::open(&path).expect("v10 database");
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL);
+                 INSERT INTO schema_version(version) VALUES (10);
+                 CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY,
+                    account_id INTEGER,
+                    folder TEXT NOT NULL,
+                    body TEXT NOT NULL
+                 );
+                 CREATE TABLE pending_sends (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id INTEGER NOT NULL,
+                    to_recipients TEXT NOT NULL,
+                    cc_json TEXT NOT NULL DEFAULT '[]',
+                    bcc_json TEXT NOT NULL DEFAULT '[]',
+                    subject TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    body_html TEXT,
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    retryable INTEGER NOT NULL DEFAULT 1,
+                    next_attempt_at TEXT,
+                    last_error TEXT,
+                    sent INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .expect("create v10 schema");
+        drop(connection);
+
+        let database = Database::open(directory.path()).expect("migrate v10 to v11");
+        let connection = database.connection().expect("open migrated database");
+        let version: i64 = connection
+            .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("version");
+        assert_eq!(version, 11);
+        let answered: String = connection
+            .query_row(
+                "SELECT name FROM pragma_table_info('messages') WHERE name = 'answered'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("answered column");
+        assert_eq!(answered, "answered");
     }
 
     #[test]
@@ -2872,6 +3013,75 @@ mod tests {
         assert_eq!(database.unread_count(None, "Inbox").expect("count"), 2);
         database.set_unread(1, false).expect("mark read");
         assert_eq!(database.unread_count(None, "Inbox").expect("count"), 1);
+    }
+
+    #[test]
+    fn folder_unread_counts_follow_local_moves_and_flags() {
+        let directory = tempdir().expect("temp directory");
+        let database = Database::open(directory.path()).expect("database");
+        let account_id = database
+            .save_account(&Account::new("jim@example.com", "Jim"))
+            .expect("save account");
+        database
+            .upsert_folders(&[
+                MailFolder {
+                    account_id,
+                    name: "Inbox".into(),
+                    remote_name: "INBOX".into(),
+                    kind: "inbox".into(),
+                    unread_count: 2,
+                },
+                MailFolder {
+                    account_id,
+                    name: "Trash".into(),
+                    remote_name: "Trash".into(),
+                    kind: "trash".into(),
+                    unread_count: 0,
+                },
+            ])
+            .expect("save folders");
+        let mut first = Message::demo_messages().remove(0);
+        first.account_id = Some(account_id);
+        first.folder = "Inbox".into();
+        first.remote_uid = Some(1);
+        first.uidvalidity = Some(7);
+        let mut second = first.clone();
+        second.id = 2;
+        second.remote_uid = Some(2);
+        let tenant = database;
+        tenant
+            .upsert_messages(&[first, second])
+            .expect("save messages");
+        let folders = tenant.load_folders().expect("load folders");
+        let count = |name: &str| {
+            folders
+                .iter()
+                .find(|folder| folder.name == name)
+                .map(|folder| folder.unread_count)
+        };
+        assert_eq!(count("Inbox"), Some(2));
+        assert_eq!(count("Trash"), Some(0));
+
+        tenant
+            .move_message_and_queue_action(account_id, 1, "Inbox", "Trash")
+            .expect("move message");
+        let folders = tenant.load_folders().expect("reload folders");
+        let count = |name: &str| {
+            folders
+                .iter()
+                .find(|folder| folder.name == name)
+                .map(|folder| folder.unread_count)
+        };
+        assert_eq!(count("Inbox"), Some(1));
+        assert_eq!(count("Trash"), Some(1));
+
+        tenant.set_unread(2, false).expect("mark read");
+        let folders = tenant.load_folders().expect("reload folders");
+        let inbox = folders
+            .iter()
+            .find(|folder| folder.name == "Inbox")
+            .map(|folder| folder.unread_count);
+        assert_eq!(inbox, Some(0));
     }
 
     #[test]
@@ -2932,6 +3142,14 @@ mod tests {
                 r#"{"value":true,"folder":"Inbox"}"#,
             )
             .expect("queue star action");
+        database
+            .queue_action(
+                Some(account_id),
+                Some(message.id),
+                "answered",
+                r#"{"value":true,"folder":"Inbox"}"#,
+            )
+            .expect("queue answered action");
 
         message.sender_name = "Updated sender".into();
         message.subject = "Updated subject".into();
@@ -2945,6 +3163,7 @@ mod tests {
         }];
         message.unread = true;
         message.starred = false;
+        message.answered = false;
         database
             .upsert_messages(&[message])
             .expect("refreshed message");
@@ -2960,6 +3179,7 @@ mod tests {
         assert!(loaded[0].has_attachments);
         assert!(!loaded[0].unread);
         assert!(loaded[0].starred);
+        assert!(loaded[0].answered);
     }
 
     #[test]
@@ -3070,7 +3290,12 @@ mod tests {
                                 Some(account_id),
                                 "Inbox",
                                 Some(1),
-                                &[(1, false, true)],
+                                &[RemoteFlags {
+                                    uid: 1,
+                                    unread: false,
+                                    starred: true,
+                                    answered: false,
+                                }],
                             )
                             .expect("concurrent write");
                     }
@@ -3115,7 +3340,12 @@ mod tests {
                 message.account_id,
                 &message.folder,
                 Some(9),
-                &[(5, false, true)],
+                &[RemoteFlags {
+                    uid: 5,
+                    unread: false,
+                    starred: true,
+                    answered: true,
+                }],
             )
             .expect("flags");
         assert_eq!(new, 0);
@@ -3127,6 +3357,7 @@ mod tests {
             .expect("message");
         assert!(!stored.unread);
         assert!(stored.starred);
+        assert!(stored.answered);
     }
 
     #[test]
@@ -3167,6 +3398,15 @@ mod tests {
         let database = Database::open(directory.path()).expect("database");
         let account = Account::new("jim@example.com", "Jim");
         let account_id = database.save_account(&account).expect("save account");
+        let mut messages = Message::demo_messages();
+        for message in messages.iter_mut().take(4) {
+            message.account_id = Some(account_id);
+            message.folder = "Inbox".into();
+            message.unread = true;
+        }
+        database
+            .upsert_messages(&messages[..4])
+            .expect("save messages");
         database
             .upsert_folders(&[
                 MailFolder {
@@ -3284,6 +3524,9 @@ mod tests {
             retryable: true,
             next_attempt_at: None,
             last_error: Some("network unavailable".into()),
+            in_reply_to: Some("<orig@example.com>".into()),
+            references: Some("<root@example.com> <orig@example.com>".into()),
+            reply_to_message_id: Some(42),
         };
         let id = database.queue_send(&send).expect("queue send");
         let loaded = database
@@ -3294,6 +3537,9 @@ mod tests {
         assert_eq!(loaded[0].cc, send.cc);
         assert_eq!(loaded[0].bcc, send.bcc);
         assert_eq!(loaded[0].attachments, send.attachments);
+        assert_eq!(loaded[0].in_reply_to, send.in_reply_to);
+        assert_eq!(loaded[0].references, send.references);
+        assert_eq!(loaded[0].reply_to_message_id, Some(42));
 
         database
             .record_send_failure(id, "still offline", true, Some("2999-01-01T00:00:00Z"))
@@ -3416,9 +3662,17 @@ mod tests {
         database
             .move_message_and_queue_action(account_id, 1, "Archive", "Inbox")
             .expect("move back");
-        assert!(database.pending_actions(account_id).expect("actions").is_empty());
+        assert!(
+            database
+                .pending_actions(account_id)
+                .expect("actions")
+                .is_empty()
+        );
         assert_eq!(
-            database.list_messages(Some(account_id), "Inbox").expect("inbox").len(),
+            database
+                .list_messages(Some(account_id), "Inbox")
+                .expect("inbox")
+                .len(),
             1
         );
     }

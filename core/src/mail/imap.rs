@@ -1,6 +1,6 @@
 use crate::mail::credentials::AuthMaterial;
 use crate::mail::mime;
-use crate::models::{Account, MailFolder, Message, PendingAction, SecurityMode};
+use crate::models::{Account, MailFolder, Message, PendingAction, RemoteFlags, SecurityMode};
 use chrono::Utc;
 use imap::types::{Fetch, Name, NameAttribute};
 use native_tls::TlsConnector;
@@ -40,9 +40,32 @@ pub struct SyncSnapshot {
     pub uidvalidity: Option<u32>,
     pub all_uids: Vec<u32>,
     pub skipped_messages: usize,
-    /// Read/starred state of recent messages that are already stored
-    /// locally, as (uid, unread, starred); only new messages are downloaded.
-    pub flags: Vec<(u32, bool, bool)>,
+    /// Read/starred/answered state of recent messages that are already stored
+    /// locally; only new messages are downloaded.
+    pub flags: Vec<RemoteFlags>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplyTarget {
+    pub remote_folder: String,
+    pub remote_uid: u32,
+    pub uidvalidity: Option<u32>,
+}
+
+/// Providers whose SMTP relay automatically saves a copy of every sent message
+/// into the account's Sent mailbox. Appending via IMAP would create duplicates
+/// (though `record_sent_message` also checks `Message-ID` before appending).
+pub fn smtp_server_auto_saves(hostname: &str) -> bool {
+    let host = hostname.trim().to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "smtp.gmail.com"
+            | "googlemail.com"
+            | "smtp.googlemail.com"
+            | "smtp.office365.com"
+            | "smtp-mail.outlook.com"
+            | "smtp.live.com"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +323,100 @@ fn test_authenticated_client<T: Read + Write>(
         .map_err(|error| ImapError::Protocol(error.to_string()))?;
     let _ = session.logout();
     Ok(())
+}
+
+/// Records a sent message in IMAP after SMTP delivery:
+/// 1. If `append_sent` is `Some((sent_remote, raw_bytes, message_id))`, appends
+///    the message to the Sent mailbox with `\Seen` unless a message with that
+///    `Message-ID` is already present.
+/// 2. If `reply_target` is `Some(target)`, marks the original message with
+///    `\Answered` when its UIDVALIDITY still matches.
+/// Returns `true` if `reply_target` was `None` or was marked `\Answered` on the
+/// server, and `false` if appending succeeded (or wasn't needed) while marking
+/// `\Answered` failed so the caller can queue a retry.
+pub fn record_sent_message(
+    account: &Account,
+    auth: &AuthMaterial,
+    append_sent: Option<(&str, &[u8], &str)>,
+    reply_target: Option<&ReplyTarget>,
+) -> Result<bool, ImapError> {
+    if append_sent.is_none() && reply_target.is_none() {
+        return Ok(true);
+    }
+    let tls = TlsConnector::builder().build()?;
+    match account.incoming.security {
+        SecurityMode::Tls => {
+            let client = connect_tls(account, &tls)
+                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            record_sent_client(client, account, auth, append_sent, reply_target)
+        }
+        SecurityMode::StartTls => {
+            let client = connect_starttls(account, &tls)
+                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            record_sent_client(client, account, auth, append_sent, reply_target)
+        }
+        SecurityMode::None => {
+            let stream =
+                tcp_stream(account).map_err(|error| ImapError::Protocol(error.to_string()))?;
+            let mut client = imap::Client::new(stream);
+            client
+                .read_greeting()
+                .map_err(|error| ImapError::Protocol(error.to_string()))?;
+            record_sent_client(client, account, auth, append_sent, reply_target)
+        }
+    }
+}
+
+fn record_sent_client<T: Read + Write>(
+    client: imap::Client<T>,
+    account: &Account,
+    auth: &AuthMaterial,
+    append_sent: Option<(&str, &[u8], &str)>,
+    reply_target: Option<&ReplyTarget>,
+) -> Result<bool, ImapError> {
+    let mut session = authenticate(client, account, auth)?;
+    if let Some((sent_remote, raw_bytes, message_id)) = append_sent {
+        if sent_remote.chars().any(char::is_control) {
+            let _ = session.logout();
+            return Err(ImapError::InvalidAction(
+                "Sent mailbox name contains control characters".into(),
+            ));
+        }
+        let already_present = !message_id.chars().any(char::is_control)
+            && !message_id.trim().is_empty()
+            && session.select(sent_remote).is_ok()
+            && session
+                .uid_search(format!(
+                    "HEADER Message-ID \"{}\"",
+                    message_id.replace('\\', "\\\\").replace('"', "\\\"")
+                ))
+                .is_ok_and(|uids| !uids.is_empty());
+        if !already_present {
+            let escaped_mailbox = sent_remote.replace('\\', "\\\\").replace('"', "\\\"");
+            session
+                .append_with_flags(&escaped_mailbox, raw_bytes, &[imap::types::Flag::Seen])
+                .map_err(|error| ImapError::Protocol(format!("append to Sent: {error}")))?;
+        }
+    }
+
+    let mut marked_answered = true;
+    if let Some(target) = reply_target {
+        marked_answered = false;
+        if let Ok(mailbox) = session.select(&target.remote_folder) {
+            let uidvalidity_ok =
+                target.uidvalidity.is_none() || mailbox.uid_validity == target.uidvalidity;
+            if uidvalidity_ok
+                && session
+                    .uid_store(target.remote_uid.to_string(), "+FLAGS (\\Answered)")
+                    .is_ok()
+            {
+                marked_answered = true;
+            }
+        }
+    }
+
+    let _ = session.logout();
+    Ok(marked_answered)
 }
 
 pub fn sync_folder(
@@ -826,7 +943,7 @@ fn apply_queued_action<T: Read + Write>(
     };
 
     match action.action.as_str() {
-        "read" | "star" => {
+        "read" | "star" | "answered" => {
             let local_folder = payload
                 .get("folder")
                 .and_then(serde_json::Value::as_str)
@@ -851,7 +968,9 @@ fn apply_queued_action<T: Read + Write>(
                 .map_err(server_failure("select mailbox: "))?;
             if mailbox.uid_validity != action.uidvalidity {
                 // The mailbox was rebuilt; this UID no longer names the message.
-                return Err(QueuedFailure::Rejected("mailbox UIDVALIDITY changed".into()));
+                return Err(QueuedFailure::Rejected(
+                    "mailbox UIDVALIDITY changed".into(),
+                ));
             }
             let value = payload
                 .get("value")
@@ -868,6 +987,8 @@ fn apply_queued_action<T: Read + Write>(
                 ("read", true) => "-FLAGS (\\Seen)",
                 ("star", true) => "+FLAGS (\\Flagged)",
                 ("star", false) => "-FLAGS (\\Flagged)",
+                ("answered", true) => "+FLAGS (\\Answered)",
+                ("answered", false) => "-FLAGS (\\Answered)",
                 _ => unreachable!(),
             };
             session
@@ -903,7 +1024,9 @@ fn apply_queued_action<T: Read + Write>(
                 .select(&source_remote)
                 .map_err(server_failure("select mailbox: "))?;
             if mailbox.uid_validity != action.uidvalidity {
-                return Err(QueuedFailure::Rejected("mailbox UIDVALIDITY changed".into()));
+                return Err(QueuedFailure::Rejected(
+                    "mailbox UIDVALIDITY changed".into(),
+                ));
             }
             // Prefer a real MOVE (RFC 6851). COPY + delete + expunge makes
             // Gmail apply its "expunged from the last visible folder"
@@ -922,9 +1045,7 @@ fn apply_queued_action<T: Read + Write>(
                 session
                     .uid_store(&uid_set, "+FLAGS (\\Deleted)")
                     .map_err(server_failure(""))?;
-                session
-                    .uid_expunge(&uid_set)
-                    .map_err(server_failure(""))?;
+                session.uid_expunge(&uid_set).map_err(server_failure(""))?;
             }
             Ok(QueuedOutcome::Applied)
         }
@@ -1036,7 +1157,16 @@ fn sync_client<T: Read + Write>(
                     .flags()
                     .iter()
                     .any(|flag| matches!(flag, imap::types::Flag::Flagged));
-                flags.push((uid, unread, starred));
+                let answered = fetch
+                    .flags()
+                    .iter()
+                    .any(|flag| matches!(flag, imap::types::Flag::Answered));
+                flags.push(RemoteFlags {
+                    uid,
+                    unread,
+                    starred,
+                    answered,
+                });
             }
         }
     }
@@ -1303,6 +1433,10 @@ fn message_from_fetch(
         .flags()
         .iter()
         .any(|flag| matches!(flag, imap::types::Flag::Flagged));
+    let answered = fetch
+        .flags()
+        .iter()
+        .any(|flag| matches!(flag, imap::types::Flag::Answered));
     let (sender_name, sender_email) = split_sender(&parsed.sender);
     let subject = parsed.subject.clone();
     let body_html = parsed.is_html.then(|| parsed.body.clone());
@@ -1331,6 +1465,7 @@ fn message_from_fetch(
         received_at,
         unread,
         starred,
+        answered,
         has_attachments: !attachments.is_empty(),
         attachments,
         thread_size: 1,
@@ -1712,7 +1847,217 @@ mod tests {
         assert_eq!(snapshot.all_uids, vec![2, 1]);
         assert_eq!(snapshot.messages.len(), 1);
         assert_eq!(snapshot.messages[0].remote_uid, Some(2));
-        assert_eq!(snapshot.flags, vec![(1, true, true)]);
+        assert_eq!(
+            snapshot.flags,
+            vec![RemoteFlags {
+                uid: 1,
+                unread: true,
+                starred: true,
+                answered: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn reconciles_answered_flag_and_reads_answered_from_sync() {
+        check_queued_flag("answered", true, "+FLAGS (\\Answered)");
+        check_queued_flag("answered", false, "-FLAGS (\\Answered)");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
+        let port = listener.local_addr().expect("server address").port();
+        let server = thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.write_all(b"* OK ready\r\n")?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let raw = include_bytes!("../../tests/fixtures/multipart-utf8.eml");
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                if command.starts_with("LOGIN ") {
+                    write_tagged(&mut stream, tag, "OK LOGIN completed")?;
+                } else if command.starts_with("SELECT ") {
+                    stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n")?;
+                    write_tagged(&mut stream, tag, "OK SELECT completed")?;
+                } else if command == "UID SEARCH ALL" {
+                    stream.write_all(b"* SEARCH 1\r\n")?;
+                    write_tagged(&mut stream, tag, "OK UID SEARCH completed")?;
+                } else if command == "UID SEARCH UNSEEN" {
+                    write_tagged(&mut stream, tag, "OK UID SEARCH completed")?;
+                } else if command.contains("UID FETCH 1 FLAGS") {
+                    stream.write_all(b"* 1 FETCH (UID 1 FLAGS (\\Seen \\Answered))\r\n")?;
+                    write_tagged(&mut stream, tag, "OK UID FETCH completed")?;
+                } else if command.contains("UID FETCH 1 ") {
+                    write_fetch(
+                        &mut stream,
+                        1,
+                        1,
+                        "\\Seen \\Answered",
+                        raw,
+                        "31-Aug-2026 12:00:00 +0000",
+                    )?;
+                    write_tagged(&mut stream, tag, "OK UID FETCH completed")?;
+                } else if command == "LOGOUT" {
+                    stream.write_all(b"* BYE\r\n")?;
+                    write_tagged(&mut stream, tag, "OK LOGOUT completed")?;
+                    break;
+                } else {
+                    write_tagged(&mut stream, tag, "OK")?;
+                }
+            }
+            Ok(())
+        });
+
+        let account = account_for_test_server(port);
+        let fresh = sync_folder(
+            &account,
+            &AuthMaterial::Password("pw".into()),
+            "INBOX",
+            "Inbox",
+            50,
+            &KnownUids::new(),
+        )
+        .expect("fresh sync");
+        assert!(fresh.messages[0].answered);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn records_sent_message_via_imap_append_and_marks_original_answered() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
+        let port = listener.local_addr().expect("server address").port();
+        let raw_message =
+            b"From: jim@example.com\r\nMessage-ID: <sent-1@example.com>\r\n\r\nHello\r\n";
+        let expected_len = raw_message.len();
+        let server = thread::spawn(move || -> std::io::Result<Vec<String>> {
+            let (mut stream, _) = listener.accept()?;
+            stream.write_all(b"* OK ready\r\n")?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut commands = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let Some((tag, rest)) = trimmed.split_once(' ') else {
+                    continue;
+                };
+                commands.push(rest.to_string());
+                if rest.starts_with("LOGIN ") {
+                    write_tagged(&mut stream, tag, "OK LOGIN completed")?;
+                } else if rest.starts_with("SELECT ") {
+                    stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n")?;
+                    write_tagged(&mut stream, tag, "OK SELECT completed")?;
+                } else if rest.starts_with("UID SEARCH ") {
+                    // Not yet in Sent on standard SMTP servers.
+                    write_tagged(&mut stream, tag, "OK SEARCH completed")?;
+                } else if rest.starts_with("APPEND ") {
+                    assert_eq!(rest, format!("APPEND \"Sent\" (\\Seen) {{{expected_len}}}"));
+                    stream.write_all(b"+ Ready for literal data\r\n")?;
+                    let mut buf = vec![0_u8; expected_len];
+                    std::io::Read::read_exact(&mut reader, &mut buf)?;
+                    assert_eq!(buf, raw_message);
+                    let mut crlf = [0_u8; 2];
+                    std::io::Read::read_exact(&mut reader, &mut crlf)?;
+                    assert_eq!(&crlf, b"\r\n");
+                    write_tagged(&mut stream, tag, "OK APPEND completed")?;
+                } else if rest.starts_with("UID STORE ") {
+                    write_tagged(&mut stream, tag, "OK STORE completed")?;
+                } else if rest == "LOGOUT" {
+                    stream.write_all(b"* BYE\r\n")?;
+                    write_tagged(&mut stream, tag, "OK LOGOUT completed")?;
+                    break;
+                } else {
+                    write_tagged(&mut stream, tag, "OK")?;
+                }
+            }
+            Ok(commands)
+        });
+
+        let account = account_for_test_server(port);
+        let target = ReplyTarget {
+            remote_folder: "INBOX".into(),
+            remote_uid: 77,
+            uidvalidity: Some(42),
+        };
+        let marked = record_sent_message(
+            &account,
+            &AuthMaterial::Password("pw".into()),
+            Some(("Sent", raw_message, "<sent-1@example.com>")),
+            Some(&target),
+        )
+        .expect("record sent message");
+        assert!(marked);
+
+        let commands = server.join().unwrap().unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.starts_with("APPEND \"Sent\" (\\Seen)"))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "UID STORE 77 +FLAGS (\\Answered)")
+        );
+    }
+
+    #[test]
+    fn skips_imap_append_if_sent_message_id_already_exists() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake IMAP server");
+        let port = listener.local_addr().expect("server address").port();
+        let raw_message =
+            b"From: jim@example.com\r\nMessage-ID: <sent-2@example.com>\r\n\r\nHello\r\n";
+        let server = thread::spawn(move || -> std::io::Result<Vec<String>> {
+            let (mut stream, _) = listener.accept()?;
+            stream.write_all(b"* OK ready\r\n")?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut commands = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let Some((tag, rest)) = trimmed.split_once(' ') else {
+                    continue;
+                };
+                commands.push(rest.to_string());
+                if rest.starts_with("LOGIN ") {
+                    write_tagged(&mut stream, tag, "OK LOGIN completed")?;
+                } else if rest.starts_with("SELECT ") {
+                    stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n")?;
+                    write_tagged(&mut stream, tag, "OK SELECT completed")?;
+                } else if rest.starts_with("UID SEARCH ") {
+                    stream.write_all(b"* SEARCH 501\r\n")?;
+                    write_tagged(&mut stream, tag, "OK SEARCH completed")?;
+                } else if rest == "LOGOUT" {
+                    stream.write_all(b"* BYE\r\n")?;
+                    write_tagged(&mut stream, tag, "OK LOGOUT completed")?;
+                    break;
+                } else {
+                    write_tagged(&mut stream, tag, "OK")?;
+                }
+            }
+            Ok(commands)
+        });
+
+        let account = account_for_test_server(port);
+        record_sent_message(
+            &account,
+            &AuthMaterial::Password("pw".into()),
+            Some(("Sent", raw_message, "<sent-2@example.com>")),
+            None,
+        )
+        .expect("dedup check");
+        let commands = server.join().unwrap().unwrap();
+        assert!(!commands.iter().any(|c| c.starts_with("APPEND ")));
     }
 
     #[test]
@@ -1936,9 +2281,24 @@ mod tests {
             uidvalidity: Some(42),
         };
         let actions = [
-            action(5, "move", 12, r#"{"folder":"Trash","source_folder":"Inbox"}"#),
-            action(6, "move", 13, r#"{"folder":"Trash","source_folder":"Trash"}"#),
-            action(7, "move", 14, r#"{"folder":"Trash","source_folder":"Inbox"}"#),
+            action(
+                5,
+                "move",
+                12,
+                r#"{"folder":"Trash","source_folder":"Inbox"}"#,
+            ),
+            action(
+                6,
+                "move",
+                13,
+                r#"{"folder":"Trash","source_folder":"Trash"}"#,
+            ),
+            action(
+                7,
+                "move",
+                14,
+                r#"{"folder":"Trash","source_folder":"Inbox"}"#,
+            ),
         ];
         let folder = |name: &str, remote: &str, kind: &str| MailFolder {
             account_id: 42,
@@ -1961,8 +2321,16 @@ mod tests {
         let commands = server.join().unwrap().unwrap();
         // 5 was refused (dropped), 6 goes nowhere (dropped), 7 still moves.
         assert_eq!(applied, vec![5, 6, 7]);
-        assert!(commands.iter().any(|c| c == "UID MOVE 14 Trash" || c == "UID MOVE 14 \"Trash\""), "{commands:?}");
-        assert!(!commands.iter().any(|c| c.starts_with("UID MOVE 13")), "{commands:?}");
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "UID MOVE 14 Trash" || c == "UID MOVE 14 \"Trash\""),
+            "{commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|c| c.starts_with("UID MOVE 13")),
+            "{commands:?}"
+        );
     }
 
     #[test]

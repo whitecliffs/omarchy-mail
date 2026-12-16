@@ -1,11 +1,23 @@
 use crate::mail::credentials::AuthMaterial;
-use crate::models::{Account, AuthMethod, PendingSend, SecurityMode};
+use crate::models::{Account, AuthMethod, PendingSend, ReplyMetadata, SecurityMode};
+use chrono::Utc;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::Mechanism;
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+static MESSAGE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct SentMessage {
+    pub raw: Vec<u8>,
+    pub message_id: String,
+}
 
 #[derive(Debug, Error)]
 pub enum SmtpError {
@@ -35,6 +47,7 @@ impl SmtpError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn send_text_with_auth(
     account: &Account,
     auth: &AuthMaterial,
@@ -45,7 +58,8 @@ pub fn send_text_with_auth(
     body: &str,
     body_html: Option<&str>,
     attachments: &[PathBuf],
-) -> Result<(), SmtpError> {
+    reply: &ReplyMetadata,
+) -> Result<SentMessage, SmtpError> {
     let named_attachments = attachments
         .iter()
         .map(|path| {
@@ -72,9 +86,11 @@ pub fn send_text_with_auth(
         body,
         body_html,
         &named_attachments,
+        reply,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_named_attachments(
     account: &Account,
     secret: &str,
@@ -86,9 +102,20 @@ fn send_named_attachments(
     body: &str,
     body_html: Option<&str>,
     attachments: &[(String, PathBuf)],
-) -> Result<(), SmtpError> {
-    let message =
-        build_message_with_names(account, to, cc, bcc, subject, body, body_html, attachments)?;
+    reply: &ReplyMetadata,
+) -> Result<SentMessage, SmtpError> {
+    let (message, message_id) = build_message_with_names(
+        account,
+        to,
+        cc,
+        bcc,
+        subject,
+        body,
+        body_html,
+        attachments,
+        reply,
+    )?;
+    let raw = message.formatted();
     let credentials = lettre::transport::smtp::authentication::Credentials::new(
         account.outgoing.username.clone(),
         secret.to_string(),
@@ -109,14 +136,14 @@ fn send_named_attachments(
     }
     let mailer = builder.build();
     mailer.send(&message)?;
-    Ok(())
+    Ok(SentMessage { raw, message_id })
 }
 
 pub fn send_pending_with_auth(
     account: &Account,
     auth: &AuthMaterial,
     send: &PendingSend,
-) -> Result<(), SmtpError> {
+) -> Result<SentMessage, SmtpError> {
     let attachments = send
         .attachments
         .iter()
@@ -142,9 +169,11 @@ pub fn send_pending_with_auth(
         &send.body,
         send.body_html.as_deref(),
         &attachments,
+        &send.reply_metadata(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_message_with_names(
     account: &Account,
     to: &str,
@@ -154,13 +183,24 @@ fn build_message_with_names(
     body: &str,
     body_html: Option<&str>,
     attachments: &[(String, PathBuf)],
-) -> Result<LettreMessage, SmtpError> {
+    reply: &ReplyMetadata,
+) -> Result<(LettreMessage, String), SmtpError> {
     let sender = account
         .email
         .parse()
         .map_err(|_| lettre::error::Error::MissingFrom)?;
     let from = Mailbox::new(Some(account.display_name.clone()), sender);
-    let mut builder = LettreMessage::builder().from(from).subject(subject);
+    let message_id = generate_message_id(&account.email, subject);
+    let mut builder = LettreMessage::builder()
+        .from(from)
+        .message_id(Some(message_id.clone()))
+        .subject(subject);
+    if let Some(in_reply_to) = reply.in_reply_to.as_deref().and_then(sanitize_header_value) {
+        builder = builder.in_reply_to(in_reply_to);
+    }
+    if let Some(references) = reply.references.as_deref().and_then(sanitize_header_value) {
+        builder = builder.references(references);
+    }
     for address in crate::mail::split_recipients(to) {
         builder = builder.to(address
             .parse()
@@ -214,7 +254,45 @@ fn build_message_with_names(
         }
         builder.multipart(multipart)?
     };
-    Ok(message)
+    Ok((message, message_id))
+}
+
+fn generate_message_id(sender_email: &str, subject: &str) -> String {
+    let mut hasher = Sha256::new();
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let counter = MESSAGE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    hasher.update(sender_email.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(subject.as_bytes());
+    let digest = hasher.finalize();
+    let mut local = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(&mut local, "{byte:02x}");
+    }
+    let domain = sender_email
+        .trim()
+        .split_once('@')
+        .map(|(_, domain)| {
+            domain
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '.' || *ch == '-')
+                .collect::<String>()
+        })
+        .filter(|domain| !domain.is_empty() && !domain.starts_with('.') && !domain.ends_with('.'))
+        .unwrap_or_else(|| "omarchy-mail.local".to_string());
+    format!("<{local}@{domain}>")
+}
+
+fn sanitize_header_value(value: &str) -> Option<String> {
+    let cleaned = value
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Calendar files are labelled so mail clients recognise invitation replies.
@@ -258,7 +336,7 @@ mod tests {
         let path = directory.path().join("notes.txt");
         fs::write(&path, b"attachment body").expect("write attachment");
         let account = Account::new("jim@example.com", "Jim");
-        let message = build_message_with_names(
+        let (message, message_id) = build_message_with_names(
             &account,
             "jane@example.com",
             &[],
@@ -267,8 +345,10 @@ mod tests {
             "Hello",
             None,
             &[("notes.txt".into(), path)],
+            &ReplyMetadata::default(),
         )
         .expect("build message");
+        assert!(message_id.ends_with("@example.com>"));
         let raw = message.formatted();
         let formatted = String::from_utf8_lossy(&raw);
 
@@ -279,7 +359,7 @@ mod tests {
     #[test]
     fn builds_plain_and_html_alternatives() {
         let account = Account::new("jim@example.com", "Jim");
-        let message = build_message_with_names(
+        let (message, _) = build_message_with_names(
             &account,
             "jane@example.com",
             &[],
@@ -288,6 +368,7 @@ mod tests {
             "A styled note",
             Some("<p><strong>A styled note</strong></p><script>bad()</script>"),
             &[],
+            &ReplyMetadata::default(),
         )
         .expect("build message");
         let bytes = message.formatted();
@@ -305,7 +386,7 @@ mod tests {
         fs::create_dir_all(path.parent().expect("staging directory")).expect("directory");
         fs::write(&path, b"attachment body").expect("write attachment");
         let account = Account::new("jim@example.com", "Jim");
-        let message = build_message_with_names(
+        let (message, _) = build_message_with_names(
             &account,
             "jane@example.com",
             &[],
@@ -314,6 +395,7 @@ mod tests {
             "Hello",
             None,
             &[("notes.txt".into(), path)],
+            &ReplyMetadata::default(),
         )
         .expect("build message");
         let raw = message.formatted();
@@ -336,7 +418,12 @@ mod tests {
         let path = directory.path().join("notes.txt");
         fs::write(&path, b"round-trip attachment").expect("write attachment");
         let account = Account::new("jim@example.com", "Jim");
-        let message = build_message_with_names(
+        let reply = ReplyMetadata {
+            in_reply_to: Some("<parent@example.com>".into()),
+            references: Some("<root@example.com> <parent@example.com>".into()),
+            reply_to_message_id: Some(7),
+        };
+        let (message, message_id) = build_message_with_names(
             &account,
             "Jane <jane@example.com>",
             &["Team <team@example.com>".into()],
@@ -345,11 +432,18 @@ mod tests {
             "Plain fallback",
             Some("<p><strong>Rich note</strong></p>"),
             &[("notes.txt".into(), path)],
+            &reply,
         )
         .expect("build message");
 
         let parsed = crate::mail::mime::parse(&message.formatted()).expect("parse serialized mail");
         assert_eq!(parsed.subject, "A styled note");
+        assert_eq!(parsed.message_id.as_deref(), Some(message_id.as_str()));
+        assert_eq!(parsed.in_reply_to.as_deref(), Some("<parent@example.com>"));
+        assert_eq!(
+            parsed.references,
+            vec!["<root@example.com>", "<parent@example.com>"]
+        );
         assert!(parsed.body.contains("Rich note"));
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].bytes, b"round-trip attachment\r\n");
@@ -370,7 +464,7 @@ mod tests {
             username: "jim@example.com".into(),
             auth: crate::models::AuthMethod::Password,
         };
-        send_text_with_auth(
+        let sent = send_text_with_auth(
             &account,
             &AuthMaterial::Password("test-password".into()),
             "Jane <jane@example.com>",
@@ -380,6 +474,7 @@ mod tests {
             "Hello from the SMTP integration fixture.",
             Some("<p>Hello from the <strong>SMTP</strong> integration fixture.</p>"),
             &[],
+            &ReplyMetadata::default(),
         )
         .expect("SMTP send");
 
@@ -399,6 +494,9 @@ mod tests {
         assert!(capture.message.contains("Subject: A socket-level note"));
         assert!(capture.message.contains("Hello from the SMTP"));
         assert!(!capture.message.contains("archive@example.com"));
+        let sent_text = String::from_utf8_lossy(&sent.raw);
+        assert!(sent_text.contains(&sent.message_id));
+        assert!(!sent_text.contains("archive@example.com"));
     }
 
     #[derive(Debug)]

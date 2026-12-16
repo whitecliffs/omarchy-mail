@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MessageListView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
     @State private var confirmEmptyTrash = false
 
     var body: some View {
@@ -10,6 +11,10 @@ struct MessageListView: View {
             ForEach(model.messages) { message in
                 MessageRow(message: message)
                     .tag(message.id)
+                    .simultaneousGesture(TapGesture(count: 2).onEnded {
+                        model.selection = [message.id]
+                        openWindow(id: "message", value: message)
+                    })
                     .contextMenu { MessageMenu(ids: menuTargets(message)) }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) { model.move([message.id], to: "Trash") } label: {
@@ -104,6 +109,7 @@ struct MessageRow: View {
                         .fontWeight(message.unread ? .semibold : .regular)
                         .lineLimit(1)
                     Spacer()
+                    if message.answered { Image(systemName: "arrowshape.turn.up.left.fill").foregroundStyle(.secondary).imageScale(.small) }
                     if message.starred { Image(systemName: "star.fill").foregroundStyle(.yellow).imageScale(.small) }
                     if message.hasAttachments { Image(systemName: "paperclip").foregroundStyle(.secondary).imageScale(.small) }
                     Text(Formatting.listDate(message.receivedAt))
@@ -143,6 +149,10 @@ struct MessageMenu: View {
             }
         }
         SnoozeMenu(ids: ids)
+        if ids.count == 1, let id = ids.first {
+            Divider()
+            Button("Print…") { Task { await model.printMessage(id: id) } }
+        }
     }
 
     private var destinations: [String] {

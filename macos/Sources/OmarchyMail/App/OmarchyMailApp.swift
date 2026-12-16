@@ -31,6 +31,14 @@ struct OmarchyMailApp: App {
         }
         .defaultSize(width: 980, height: 720)
 
+        WindowGroup("Message", id: "message", for: MessageSummary.self) { $summary in
+            if let summary {
+                MessageWindowView(summary: summary)
+                    .environment(model)
+            }
+        }
+        .defaultSize(width: 760, height: 640)
+
         Settings {
             SettingsView()
                 .environment(model)
@@ -47,6 +55,11 @@ struct MailCommands: Commands {
             Button("New Message") { openWindow(id: "compose", value: ComposeRequest.new) }
                 .keyboardShortcut("n")
         }
+        CommandGroup(replacing: .printItem) {
+            Button("Print…") { Task { await model.printSelectedMessage() } }
+                .keyboardShortcut("p", modifiers: .command)
+                .disabled(model.selectedMessage == nil)
+        }
         CommandMenu("Mailbox") {
             Button("Check for New Mail") { Task { await model.syncNow() } }
                 .keyboardShortcut("r")
@@ -56,5 +69,14 @@ struct MailCommands: Commands {
             Button("Todo List") { openWindow(id: "planner", value: PlannerTab.todos) }
                 .keyboardShortcut("2", modifiers: [.command, .option])
         }
+    }
+}
+
+struct MessageWindowView: View {
+    let summary: MessageSummary
+
+    var body: some View {
+        ReaderView(summary: summary, standalone: true)
+            .frame(minWidth: 560, minHeight: 480)
     }
 }

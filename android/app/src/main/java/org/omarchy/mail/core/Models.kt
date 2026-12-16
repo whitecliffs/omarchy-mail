@@ -57,6 +57,7 @@ data class MessageSummary(
     val receivedAt: String = "",
     val unread: Boolean = false,
     val starred: Boolean = false,
+    val answered: Boolean = false,
     val hasAttachments: Boolean = false,
     val listUnsubscribe: String? = null,
     val listUnsubscribeOneClick: Boolean = false,
@@ -102,6 +103,9 @@ data class PendingSend(
     val nextAttemptAt: String? = null,
     val lastError: String? = null,
     val scheduled: Boolean = false,
+    val inReplyTo: String? = null,
+    val references: String? = null,
+    val replyToMessageId: Long? = null,
 )
 
 @Serializable

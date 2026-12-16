@@ -3,7 +3,9 @@ import SwiftUI
 struct ReaderView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismiss) private var dismiss
     let summary: MessageSummary
+    var standalone = false
 
     @State private var detail: MessageDetail?
     @State private var html: String?
@@ -69,6 +71,10 @@ struct ReaderView: View {
                 Button("Edit Draft") {
                     if let detail { openWindow(id: "compose", value: ComposeRequest.draft(detail.id)) }
                 }
+                Button { Task { await model.printMessage(id: summary.id) } } label: {
+                    Label("Print", systemImage: "printer")
+                }
+                .help("Print (⌘P)")
             } else if summary.folder != "Outbox" {
                 Button { openWindow(id: "compose", value: ComposeRequest.reply(summary.id, all: false)) } label: {
                     Label("Reply", systemImage: "arrowshape.turn.up.left")
@@ -79,10 +85,20 @@ struct ReaderView: View {
                 Button { openWindow(id: "compose", value: ComposeRequest.forward(summary.id)) } label: {
                     Label("Forward", systemImage: "arrowshape.turn.up.right")
                 }
-                Button { model.move([summary.id], to: "Archive") } label: { Label("Archive", systemImage: "archivebox") }
+                Button {
+                    model.move([summary.id], to: "Archive")
+                    if standalone { dismiss() }
+                } label: { Label("Archive", systemImage: "archivebox") }
                     .help("Archive")
-                Button { model.move([summary.id], to: "Trash") } label: { Label("Delete", systemImage: "trash") }
+                Button {
+                    model.move([summary.id], to: "Trash")
+                    if standalone { dismiss() }
+                } label: { Label("Delete", systemImage: "trash") }
                     .help("Move to Trash")
+                Button { Task { await model.printMessage(id: summary.id) } } label: {
+                    Label("Print", systemImage: "printer")
+                }
+                .help("Print (⌘P)")
                 if summary.folder == "Snoozed" {
                     Button("Unsnooze") { model.unsnooze(summary.id) }
                 } else {
@@ -108,6 +124,7 @@ struct ReaderView: View {
                     Text("Remote images are blocked to protect your privacy.").foregroundStyle(.secondary)
                     Button("Load Images") {
                         remoteImages = true
+                        model.allowedRemoteImageIds.insert(summary.id)
                         Task { await loadHTML() }
                     }
                     Button("Always Load from \(summary.senderEmail)") { Task { await trustSender() } }
@@ -179,18 +196,17 @@ struct ReaderView: View {
             self.error = error.localizedDescription
         }
         if detail?.bodyHtml != nil {
-            // Remote images load only if blocking is off or this sender is trusted.
-            let prefs = await model.preferencesObject()
-            let trusted = (prefs["allowed_remote_image_senders"] as? [String] ?? []).map { $0.lowercased() }
-            remoteImages = !(prefs["block_remote_images"] as? Bool ?? true)
-                || trusted.contains(summary.senderEmail.lowercased())
+            // Remote images load only if blocking is off, loaded once, or this sender is trusted.
+            remoteImages = await model.remoteImagesAllowed(for: summary.id, senderEmail: summary.senderEmail)
             await loadHTML()
         }
         await loadInvitation()
         // Mark read after a short look, like the Linux reader.
         if summary.unread {
             try? await Task.sleep(for: .seconds(1.5))
-            if !Task.isCancelled, model.selectedMessage?.id == summary.id { model.setUnread([summary.id], false) }
+            if !Task.isCancelled, standalone || model.selectedMessage?.id == summary.id {
+                model.setUnread([summary.id], false)
+            }
         }
     }
 

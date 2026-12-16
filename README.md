@@ -43,8 +43,9 @@ The current working slice includes the GTK4/libadwaita shell, responsive
 three-pane layout, first-run account flow, Secret Service credential storage,
 SQLite/FTS cache, safe MIME boundary, provider discovery, background IMAP
 fetch workers, TLS/STARTTLS SMTP sending, native notifications, local message
-actions, server mailbox discovery with on-demand folder fetching, unified and
-per-account cached-folder navigation, resumable local drafts,
+actions, server mailbox discovery with on-demand folder fetching, unified
+(including a combined Spam box) and per-account cached-folder navigation,
+resumable local drafts,
 reply/reply-all/forward prefilling, file attachments, compose/settings surfaces
 with separate Cc/Bcc fields, resumable draft editing, lightweight
 plain-text/HTML composition with safe formatting, links, and account signatures,
@@ -65,9 +66,11 @@ multi-selection with batch read/unread, star, archive, and trash actions, and
 load cached folders in bounded 100-message pages.
 Pane widths are remembered in the local preferences file, and message-list
 keyboard commands include reply (`r`), forward (`f`), archive (`a`), trash
-(`Delete`), read/unread (`u`), star (`s`), refresh (`Ctrl+R`), compose
+(`Delete`), read/unread (`u`), star (`s`), print (`Ctrl+P`), refresh (`Ctrl+R`), compose
 (`Ctrl+N`), and Settings (`Ctrl+,`). Hold Ctrl while clicking to toggle
-message selection, or Shift-click to select a contiguous range.
+message selection, or Shift-click to select a contiguous range. Double-click a
+message to open it in its own reading window; right-click an account in the
+sidebar to check it, create a folder, or empty its Trash.
 
 Cached mailbox and Outbox reads run on workers as well, with scope-generation
 checks so a slow folder read cannot replace a newer selection.

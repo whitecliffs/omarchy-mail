@@ -125,14 +125,14 @@ window.omarchy-mail-window {{
 .mail-message-row > * {{ min-width: 0; }}
 .mail-message-row:hover {{ background: alpha(@om-lighter-background, 0.42); }}
 .mail-message-row:selected {{ background: @om-selection; border-left: 3px solid @om-accent; padding-left: 11px; }}
-.mail-message-row:selected .mail-preview, .mail-message-row:selected .mail-date, .mail-message-row:selected .mail-count, .mail-message-row:selected .mail-attachment {{ color: @om-light-foreground; opacity: 0.82; }}
+.mail-message-row:selected .mail-preview, .mail-message-row:selected .mail-date, .mail-message-row:selected .mail-count, .mail-message-row:selected .mail-attachment, .mail-message-row:selected .mail-replied {{ color: @om-light-foreground; opacity: 0.82; }}
 .mail-message-row.unread .mail-sender, .mail-message-row.unread .mail-subject {{ color: @om-light-foreground; font-weight: 700; }}
 .mail-sender {{ color: @om-foreground; }}
 .mail-subject {{ color: @om-foreground; }}
 .mail-preview, .mail-date, .mail-recipient {{ color: @om-muted; }}
 .mail-unread-dot {{ color: @om-accent; font-size: 1.15em; }}
 .mail-star {{ color: @om-yellow; }}
-.mail-attachment {{ color: @om-muted; }}
+.mail-attachment, .mail-replied {{ color: @om-muted; }}
 .mail-reader-subject {{ color: @om-light-foreground; font-size: 1.5em; font-weight: 700; }}
 .mail-reader-sender {{ color: @om-light-foreground; font-weight: 700; }}
 .mail-reader-meta {{ color: @om-muted; }}

@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AttachFile
@@ -423,6 +424,7 @@ private fun MessageRow(model: AppViewModel, message: MessageSummary) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(message.sender, fontWeight = if (message.unread) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (message.answered) Icon(Icons.AutoMirrored.Filled.Reply, "Replied", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (message.starred) Icon(Icons.Default.Star, "Starred", Modifier.size(16.dp), tint = Color(0xFFE5B100))
                     if (message.hasAttachments) Icon(Icons.Default.AttachFile, "Attachment", Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))

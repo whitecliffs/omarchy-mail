@@ -10,6 +10,9 @@ struct ComposePrefill: Codable, Hashable, Sendable {
     var body = ""
     var bodyHtml: String?
     var attachments: [String] = []
+    var replyToMessageId: Int64? = nil
+    var inReplyTo: String? = nil
+    var references: String? = nil
 }
 
 /// What a composer window opens with.
@@ -23,7 +26,9 @@ enum ComposeRequest: Codable, Hashable, Sendable {
     static func restore(_ send: PendingSend) -> ComposeRequest {
         .prefill(ComposePrefill(accountId: send.accountId, to: send.to, cc: send.cc.joined(separator: ", "),
                                 bcc: send.bcc.joined(separator: ", "), subject: send.subject, body: send.body,
-                                bodyHtml: send.bodyHtml, attachments: send.attachments.map(\.path)))
+                                bodyHtml: send.bodyHtml, attachments: send.attachments.map(\.path),
+                                replyToMessageId: send.replyToMessageId, inReplyTo: send.inReplyTo,
+                                references: send.references))
     }
 }
 
@@ -42,6 +47,9 @@ struct ComposeView: View {
     @State private var attachments: [String] = []
     @State private var draftId: Int64?
     @State private var openedDraft = false
+    @State private var replyToMessageId: Int64?
+    @State private var inReplyTo: String?
+    @State private var references: String?
     @State private var error = ""
     @State private var contacts: [Contact] = []
     @State private var importing = false
@@ -272,10 +280,14 @@ struct ComposeView: View {
             accountId = prefill.accountId ?? accountId
             (to, cc, bcc, subject, messageBody, attachments) =
                 (prefill.to, prefill.cc, prefill.bcc, prefill.subject, prefill.body, prefill.attachments)
+            replyToMessageId = prefill.replyToMessageId
+            inReplyTo = prefill.inReplyTo
+            references = prefill.references
             if let html = prefill.bodyHtml { startRich(.html(html)) }
             showCc = !cc.isEmpty || !bcc.isEmpty
         case .reply(let id, let all):
             guard let message = try? await Core.call(MessageDetail.self, "message.get", ["id": id]) else { return }
+            replyToMessageId = id
             accountId = message.accountId ?? accountId
             to = message.senderEmail
             if all {
@@ -356,6 +368,9 @@ struct ComposeView: View {
         var message = OutgoingMessage(accountId: accountId, to: to, cc: cc, bcc: bcc, subject: subject,
                                       body: currentBody, attachments: attachments)
         message.bodyHtml = currentHTML
+        message.replyToMessageId = replyToMessageId
+        message.inReplyTo = inReplyTo
+        message.references = references
         let draft = draftId
         dismiss()
         do {

@@ -46,7 +46,8 @@ sealed interface ComposeRequest {
     data class Draft(val id: Long) : ComposeRequest
     data class Prefill(val accountId: Long?, val to: String, val cc: String = "", val bcc: String = "",
                        val subject: String = "", val body: String = "", val attachments: List<String> = emptyList(),
-                       val bodyHtml: String? = null) : ComposeRequest
+                       val bodyHtml: String? = null, val replyToMessageId: Long? = null,
+                       val inReplyTo: String? = null, val references: String? = null) : ComposeRequest
 }
 
 sealed interface Screen {
@@ -60,11 +61,16 @@ sealed interface Screen {
 
 /** A message ready to queue. */
 data class Outgoing(val accountId: Long, val to: String, val cc: String, val bcc: String, val subject: String,
-                    val body: String, val attachments: List<String>, val bodyHtml: String? = null) {
+                    val body: String, val attachments: List<String>, val bodyHtml: String? = null,
+                    val replyToMessageId: Long? = null, val inReplyTo: String? = null,
+                    val references: String? = null) {
     fun arguments(sendAt: Instant) = args {
         put("account_id", accountId); put("to", to); put("cc", cc); put("bcc", bcc)
         put("subject", subject); put("body", body); put("send_at", sendAt.toString())
         bodyHtml?.let { put("body_html", it) }
+        replyToMessageId?.let { put("reply_to_message_id", it) }
+        inReplyTo?.let { put("in_reply_to", it) }
+        references?.let { put("references", it) }
         put("attachments", JsonArray(attachments.map { JsonPrimitive(it) }))
     }
 }
@@ -372,7 +378,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val report = runCatching { Core.get<OutboxReport>("outbox.send_due", args { put("account_id", message.accountId) }) }.getOrNull()
             status = when {
                 report?.error != null -> "Message waiting in Outbox: ${report.error}"
-                (report?.sent ?: 0) > 0 -> "Message sent"
+                (report?.sent ?: 0) > 0 -> {
+                    reload()
+                    "Message sent"
+                }
                 else -> status
             }
             refreshCounts()
@@ -389,7 +398,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (send == null) { status = "Too late to undo · the message was already sent"; return@launch }
             status = "Sending undone"
             open(Screen.Compose(ComposeRequest.Prefill(send.accountId, send.to, send.cc.joinToString(", "),
-                send.bcc.joinToString(", "), send.subject, send.body, send.attachments.map { it.path }, send.bodyHtml)))
+                send.bcc.joinToString(", "), send.subject, send.body, send.attachments.map { it.path }, send.bodyHtml,
+                send.replyToMessageId, send.inReplyTo, send.references)))
             refreshCounts()
         }
     }

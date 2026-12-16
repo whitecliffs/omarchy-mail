@@ -1,5 +1,5 @@
 use crate::database::{Database, DatabaseError};
-use crate::models::{OutgoingAttachment, PendingSend};
+use crate::models::{OutgoingAttachment, PendingSend, ReplyMetadata};
 use crate::security;
 use chrono::{Duration, Utc};
 use std::fs;
@@ -19,6 +19,7 @@ pub enum OutboxError {
 /// before the queue row is created. The SMTP worker can therefore retry after
 /// the original files move or disappear, without retaining arbitrary source
 /// paths in the outbox.
+#[allow(clippy::too_many_arguments)]
 pub fn queue_failed_send(
     database: &Database,
     account_id: i64,
@@ -29,6 +30,7 @@ pub fn queue_failed_send(
     body: &str,
     body_html: Option<&str>,
     attachment_paths: &[PathBuf],
+    reply: &ReplyMetadata,
     smtp_error: &str,
     retryable: bool,
 ) -> Result<i64, OutboxError> {
@@ -48,6 +50,9 @@ pub fn queue_failed_send(
         retryable,
         next_attempt_at: retryable.then(|| (Utc::now() + Duration::seconds(2)).to_rfc3339()),
         last_error: Some(smtp_error.to_string()),
+        in_reply_to: reply.in_reply_to.clone(),
+        references: reply.references.clone(),
+        reply_to_message_id: reply.reply_to_message_id,
     };
     match database.queue_send(&send) {
         Ok(id) => Ok(id),
@@ -70,6 +75,7 @@ pub fn queue_send_at(
     body: &str,
     body_html: Option<&str>,
     attachment_paths: &[PathBuf],
+    reply: &ReplyMetadata,
     send_at: chrono::DateTime<Utc>,
 ) -> Result<i64, OutboxError> {
     let (staging_dir, attachments) = stage_attachments(attachment_paths)?;
@@ -88,6 +94,9 @@ pub fn queue_send_at(
         retryable: true,
         next_attempt_at: Some(send_at.to_rfc3339()),
         last_error: None,
+        in_reply_to: reply.in_reply_to.clone(),
+        references: reply.references.clone(),
+        reply_to_message_id: reply.reply_to_message_id,
     };
     match database.queue_send(&send) {
         Ok(id) => Ok(id),
