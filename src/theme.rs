@@ -108,23 +108,25 @@ window.omarchy-mail-window {{
 .mail-middle {{ background: @om-background; border-right: 1px solid alpha(@om-muted, 0.28); }}
 .mail-reader {{ background: @om-background; }}
 .mail-section-label {{ color: @om-muted; font-size: 0.78em; font-weight: 700; letter-spacing: 0.06em; }}
-.mail-sidebar-row {{ min-height: 34px; border-radius: 8px; color: @om-foreground; }}
+button.mail-sidebar-button {{ min-height: 0; min-width: 0; padding: 0; margin: 0; border-radius: 8px; }}
+.mail-sidebar-row {{ min-height: 28px; padding: 3px 8px; border-radius: 8px; color: @om-foreground; }}
 .mail-sidebar-row:hover {{ background: alpha(@om-lighter-background, 0.62); }}
-.mail-sidebar-row.selected {{ background: @om-selection; color: @om-light-foreground; padding-left: 6px; }}
+.mail-sidebar-row.selected {{ background: @om-selection; color: @om-light-foreground; padding-left: 10px; }}
 .mail-sidebar-row.selected label, .mail-sidebar-row.selected image, .mail-sidebar-row.selected .mail-count {{ color: @om-light-foreground; }}
 .mail-count {{ color: @om-muted; font-size: 0.86em; }}
 .mail-filter-bar {{ background: @om-dark-background; border-bottom: 1px solid alpha(@om-muted, 0.24); }}
-.mail-selection-bar {{ background: alpha(@om-selection, 0.34); border-bottom: 1px solid alpha(@om-muted, 0.2); border-radius: 0 0 8px 8px; padding: 4px 6px; }}
-.mail-selection-bar button {{ min-height: 28px; padding: 2px 8px; }}
+.mail-selection-bar {{ background: alpha(@om-selection, 0.34); border-bottom: 1px solid alpha(@om-muted, 0.2); border-radius: 8px; padding: 5px 8px; }}
+.mail-selection-bar button {{ min-height: 24px; min-width: 0; padding: 2px 7px; font-size: 0.92em; }}
 .mail-selection-bar button:hover {{ background: alpha(@om-lighter-background, 0.52); }}
 .mail-load-more {{ color: @om-muted; min-height: 30px; padding: 4px 14px; }}
 .mail-load-more:hover {{ color: @om-light-foreground; background: alpha(@om-selection, 0.55); }}
-.mail-sidebar-secondary {{ color: @om-muted; padding: 4px 8px; }}
+.mail-sidebar-secondary {{ color: @om-muted; min-height: 26px; padding: 2px 8px; }}
 .mail-sidebar-secondary:hover {{ color: @om-light-foreground; background: alpha(@om-lighter-background, 0.42); }}
-.mail-message-row {{ min-height: 86px; border-bottom: 1px solid alpha(@om-muted, 0.17); padding: 8px 14px; }}
+.mail-message-row {{ min-height: 0; border-bottom: 1px solid alpha(@om-muted, 0.17); padding: 6px 12px; }}
 .mail-message-row > * {{ min-width: 0; }}
 .mail-message-row:hover {{ background: alpha(@om-lighter-background, 0.42); }}
-.mail-message-row:selected {{ background: @om-selection; border-left: 3px solid @om-accent; padding-left: 11px; }}
+.mail-message-row:selected {{ background: @om-selection; border-left: 3px solid @om-accent; padding-left: 9px; }}
+.mail-message-row button.mail-star {{ min-width: 24px; min-height: 24px; padding: 2px; }}
 .mail-message-row:selected .mail-preview, .mail-message-row:selected .mail-date, .mail-message-row:selected .mail-count, .mail-message-row:selected .mail-attachment {{ color: @om-light-foreground; opacity: 0.82; }}
 .mail-message-row.unread .mail-sender, .mail-message-row.unread .mail-subject {{ color: @om-light-foreground; font-weight: 700; }}
 .mail-sender {{ color: @om-foreground; }}

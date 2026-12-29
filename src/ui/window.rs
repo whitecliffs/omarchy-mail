@@ -965,8 +965,8 @@ fn build_filter_bar() -> (gtk::Box, gtk::SearchEntry, gtk::Button, gtk::Button) 
     search.set_placeholder_text(Some("Search messages"));
     search.set_hexpand(true);
     search.set_margin_start(12);
-    search.set_margin_top(10);
-    search.set_margin_bottom(10);
+    search.set_margin_top(7);
+    search.set_margin_bottom(7);
     search.set_tooltip_text(Some("Search sender, recipients, subject, and message text"));
     search.set_widget_name("message-search");
     bar.append(&search);
@@ -976,8 +976,8 @@ fn build_filter_bar() -> (gtk::Box, gtk::SearchEntry, gtk::Button, gtk::Button) 
     empty_trash.set_tooltip_text(Some(
         "Permanently delete every message in the selected Trash mailbox",
     ));
-    empty_trash.set_margin_top(10);
-    empty_trash.set_margin_bottom(10);
+    empty_trash.set_margin_top(7);
+    empty_trash.set_margin_bottom(7);
     empty_trash.set_visible(false);
     bar.append(&empty_trash);
 
@@ -985,8 +985,8 @@ fn build_filter_bar() -> (gtk::Box, gtk::SearchEntry, gtk::Button, gtk::Button) 
     // and falls back to a confusing missing-icon glyph. This native filter
     // glyph is available in the same theme and reads as adjustable filters.
     let filter = icon_button("nautilus-search-filters-symbolic", "Filter messages");
-    filter.set_margin_top(10);
-    filter.set_margin_bottom(10);
+    filter.set_margin_top(7);
+    filter.set_margin_bottom(7);
     filter.set_margin_end(12);
     bar.append(&filter);
     (bar, search, filter, empty_trash)
@@ -1002,21 +1002,27 @@ fn build_selection_bar() -> (
     gtk::Button,
     gtk::Button,
 ) {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let bar = gtk::Box::new(gtk::Orientation::Vertical, 4);
     bar.add_css_class("mail-selection-bar");
-    bar.set_margin_start(12);
-    bar.set_margin_end(12);
-    bar.set_margin_top(2);
-    bar.set_margin_bottom(8);
+    bar.set_margin_start(8);
+    bar.set_margin_end(8);
+    bar.set_margin_top(4);
+    bar.set_margin_bottom(4);
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let count = gtk::Label::new(Some("0 selected"));
     count.set_xalign(0.0);
     count.set_hexpand(true);
     count.add_css_class("mail-reader-meta");
-    bar.append(&count);
+    header.append(&count);
+    let clear = gtk::Button::with_label("Clear");
+    clear.set_tooltip_text(Some("Clear message selection"));
+    clear.set_has_frame(false);
+    header.append(&clear);
+    bar.append(&header);
 
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    actions.set_halign(gtk::Align::End);
-    actions.set_hexpand(true);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    actions.set_halign(gtk::Align::Start);
     let mark_read = gtk::Button::with_label("Read");
     mark_read.set_tooltip_text(Some("Mark selected messages as read"));
     let mark_unread = gtk::Button::with_label("Unread");
@@ -1028,9 +1034,7 @@ fn build_selection_bar() -> (
     let trash = gtk::Button::with_label("Trash");
     trash.set_tooltip_text(Some("Move selected messages to Trash"));
     trash.add_css_class("destructive-action");
-    let clear = gtk::Button::with_label("Clear");
-    clear.set_tooltip_text(Some("Clear message selection"));
-    for button in [&mark_read, &mark_unread, &star, &archive, &trash, &clear] {
+    for button in [&mark_read, &mark_unread, &star, &archive, &trash] {
         button.set_has_frame(false);
         actions.append(button);
     }
@@ -1499,15 +1503,16 @@ fn render_sidebar(state: &Rc<AppState>) {
     state.sidebar_structure.replace(Some(structure));
     state.sidebar_rows.borrow_mut().clear();
     clear(&state.sidebar);
-    let inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    inner.set_margin_start(14);
-    inner.set_margin_end(14);
-    inner.set_margin_top(18);
-    inner.set_margin_bottom(18);
+    let inner = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    inner.set_margin_start(10);
+    inner.set_margin_end(10);
+    inner.set_margin_top(10);
+    inner.set_margin_bottom(10);
 
     let unified = gtk::Label::new(Some("UNIFIED"));
     unified.set_xalign(0.0);
     unified.add_css_class("mail-section-label");
+    unified.set_margin_bottom(2);
     inner.append(&unified);
 
     let inbox_messages = state
@@ -1568,7 +1573,8 @@ fn render_sidebar(state: &Rc<AppState>) {
     let planner_heading = gtk::Label::new(Some("PLANNER"));
     planner_heading.set_xalign(0.0);
     planner_heading.add_css_class("mail-section-label");
-    planner_heading.set_margin_top(14);
+    planner_heading.set_margin_top(10);
+    planner_heading.set_margin_bottom(2);
     inner.append(&planner_heading);
     inner.append(&planner_sidebar_button(
         state,
@@ -1583,13 +1589,14 @@ fn render_sidebar(state: &Rc<AppState>) {
         PlannerTab::Todos,
     ));
     let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
-    separator.set_margin_top(12);
-    separator.set_margin_bottom(6);
+    separator.set_margin_top(6);
+    separator.set_margin_bottom(4);
     inner.append(&separator);
 
     let accounts_heading = gtk::Label::new(Some("ACCOUNTS"));
     accounts_heading.set_xalign(0.0);
     accounts_heading.add_css_class("mail-section-label");
+    accounts_heading.set_margin_bottom(2);
     inner.append(&accounts_heading);
 
     let accounts = state.accounts.borrow();
@@ -1608,7 +1615,7 @@ fn render_sidebar(state: &Rc<AppState>) {
 
     let add_account = gtk::Button::with_label("Add account");
     add_account.add_css_class("mail-accent-button");
-    add_account.set_margin_top(12);
+    add_account.set_margin_top(8);
     let state_for_account = state.clone();
     add_account.connect_clicked(move |_| open_account_dialog(state_for_account.clone()));
     inner.append(&add_account);
@@ -1624,6 +1631,7 @@ fn planner_sidebar_button(
 ) -> gtk::Button {
     let button = gtk::Button::new();
     button.set_has_frame(false);
+    button.add_css_class("mail-sidebar-button");
     button.set_halign(gtk::Align::Fill);
     button.set_child(Some(&sidebar_row(label, icon, None)));
     button.set_tooltip_text(Some(&format!("Open {label}")));
@@ -2715,7 +2723,8 @@ fn account_expander(account: &Account, state: Rc<AppState>) -> gtk::Expander {
         .cloned()
         .collect::<Vec<_>>();
     let folders = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    folders.set_margin_start(24);
+    folders.set_margin_start(14);
+    folders.set_margin_top(2);
     for name in [
         "Inbox", "Drafts", "Sent", "Outbox", "Archive", "Spam", "Trash",
     ] {
@@ -2755,7 +2764,7 @@ fn account_expander(account: &Account, state: Rc<AppState>) -> gtk::Expander {
     if !custom.is_empty() {
         let custom_expander = gtk::Expander::new(Some("Folders"));
         let custom_rows = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        custom_rows.set_margin_start(12);
+        custom_rows.set_margin_start(10);
         for folder in custom {
             custom_rows.append(&sidebar_action_row(
                 &state,
@@ -2778,7 +2787,7 @@ fn account_expander(account: &Account, state: Rc<AppState>) -> gtk::Expander {
     let new_folder = gtk::Button::with_label("New folder");
     new_folder.set_has_frame(false);
     new_folder.set_halign(gtk::Align::Start);
-    new_folder.set_margin_start(12);
+    new_folder.set_margin_start(8);
     new_folder.set_margin_top(4);
     new_folder.add_css_class("mail-sidebar-secondary");
     let state_for_new_folder = state.clone();
@@ -2802,14 +2811,10 @@ fn account_expander(account: &Account, state: Rc<AppState>) -> gtk::Expander {
 }
 
 fn sidebar_row(label: &str, icon: &str, count: Option<usize>) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.add_css_class("mail-sidebar-row");
-    row.set_margin_top(1);
-    row.set_margin_bottom(1);
-    row.set_margin_start(4);
-    row.set_margin_end(4);
     let image = gtk::Image::from_icon_name(icon);
-    image.set_pixel_size(17);
+    image.set_pixel_size(16);
     row.append(&image);
     let text = gtk::Label::new(Some(label));
     text.set_xalign(0.0);
@@ -2844,6 +2849,7 @@ fn sidebar_action_row(
     }
     let button = gtk::Button::new();
     button.set_has_frame(false);
+    button.add_css_class("mail-sidebar-button");
     button.set_halign(gtk::Align::Fill);
     button.set_child(Some(&row));
     button.set_tooltip_text(Some(&format!("Show {label}")));
@@ -4181,7 +4187,7 @@ fn message_row(message: &Message, date_time_format: &str) -> (gtk::ListBoxRow, g
         row.add_css_class("unread");
     }
 
-    let layout = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let layout = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     layout.set_hexpand(true);
     layout.set_size_request(0, -1);
     let indicator = gtk::Label::new(Some(if message.unread { "●" } else { " " }));
@@ -4190,7 +4196,7 @@ fn message_row(message: &Message, date_time_format: &str) -> (gtk::ListBoxRow, g
     indicator.set_size_request(12, -1);
     layout.append(&indicator);
 
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
     text.set_hexpand(true);
     text.set_size_request(0, -1);
     let sender = gtk::Label::new(Some(&message.sender_name));
@@ -4220,9 +4226,9 @@ fn message_row(message: &Message, date_time_format: &str) -> (gtk::ListBoxRow, g
     text.append(&preview);
     layout.append(&text);
 
-    let trailing = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let trailing = gtk::Box::new(gtk::Orientation::Vertical, 2);
     trailing.set_valign(gtk::Align::Start);
-    trailing.set_size_request(96, -1);
+    trailing.set_size_request(84, -1);
     let date = gtk::Label::new(Some(&format_message_date_with_format(
         &message.received_at,
         date_time_format,
@@ -4252,6 +4258,7 @@ fn message_row(message: &Message, date_time_format: &str) -> (gtk::ListBoxRow, g
         },
         "Star or unstar message",
     );
+    star.set_has_frame(false);
     star.add_css_class("mail-star");
     star.set_sensitive(message.id >= 0);
     star.set_widget_name(&format!("star-{}", message.id));
@@ -11589,19 +11596,25 @@ mod tests {
             .map(|i| format!("recipient{i}@example.com"))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut long_message = Message::demo_messages().remove(0);
-        long_message.account_id = account.id;
-        long_message.folder = "Inbox".into();
-        long_message.subject =
+        let mut demo = Message::demo_messages();
+        for (i, message) in demo.iter_mut().enumerate() {
+            message.account_id = account.id;
+            message.folder = "Inbox".into();
+            message.thread_key = Some(format!("laptop-{i}"));
+            message.body_html = None;
+            message.attachments.clear();
+        }
+        demo[0].subject =
             "Quarterly laptop resolution check with a fairly long subject line".into();
-        long_message.recipients = many_recipients;
-        long_message.body = long_body;
-        long_message.body_html = None;
-        long_message.attachments.clear();
-        let mut messages = vec![long_message.clone()];
-        database.upsert_messages(&messages).unwrap();
-        messages = database.list_messages(None, "Inbox").unwrap();
-        let msg = messages[0].clone();
+        demo[0].recipients = many_recipients;
+        demo[0].body = long_body;
+        database.upsert_messages(&demo).unwrap();
+        let messages = database.list_messages(None, "Inbox").unwrap();
+        let msg = messages
+            .iter()
+            .find(|m| m.subject.starts_with("Quarterly laptop resolution check"))
+            .cloned()
+            .expect("long message");
 
         let (default_w, default_h) = main_window_default_size();
         let status = gtk::Label::new(Some("Ready"));
@@ -11659,7 +11672,7 @@ mod tests {
             accounts: RefCell::new(vec![account]),
             preferences: RefCell::new(prefs),
             folders: RefCell::new(Vec::new()),
-            messages: RefCell::new(messages),
+            messages: RefCell::new(messages.clone()),
             sidebar,
             sidebar_structure: RefCell::new(None),
             sidebar_rows: RefCell::new(Vec::new()),
@@ -11681,7 +11694,7 @@ mod tests {
             cache_load_pending: Cell::new(false),
             scope: RefCell::new(MailScope::Unified("Inbox".into())),
             search_filters: RefCell::new(SearchFilters::default()),
-            selected_message: RefCell::new(Some(msg.id)),
+            selected_message: RefCell::new(None),
             read_dwell_generation: Cell::new(0),
             calendar_sync_busy: Cell::new(false),
             calendar_sync_status: RefCell::new(String::new()),
@@ -11718,7 +11731,6 @@ mod tests {
         let last_width = Rc::new(Cell::new(0));
         render_sidebar(&state);
         render_messages(&state, "");
-        render_reader(&state, Some(msg.clone()));
         set_status(
             &state,
             "Synchronising a very long status message with detailed IMAP server diagnostics that previously pushed the entire Omarchy Mail main window past the laptop edge",
@@ -11735,6 +11747,75 @@ mod tests {
             &applying_layout,
             &last_width,
         );
+        pump(Duration::from_millis(250));
+
+        // Verify compact sidebar and message row heights.
+        let sidebar_button = find_widget::<gtk::Button>(state.sidebar.upcast_ref(), &|b| {
+            b.has_css_class("mail-sidebar-button") && b.is_visible()
+        })
+        .expect("sidebar row button");
+        assert!(
+            sidebar_button.height() > 0 && sidebar_button.height() <= 36,
+            "sidebar row height {} exceeds 36px",
+            sidebar_button.height()
+        );
+        let first_row = state
+            .message_list
+            .row_at_index(0)
+            .expect("first message row");
+        assert!(
+            first_row.height() > 0 && first_row.height() <= 78,
+            "message row height {} exceeds 78px",
+            first_row.height()
+        );
+
+        // Select two messages and verify every bulk-action button fits inside middle and window.
+        let second_row = state
+            .message_list
+            .row_at_index(1)
+            .expect("second message row");
+        state.refreshing_selection.set(true);
+        state.message_list.select_row(Some(&first_row));
+        state.message_list.select_row(Some(&second_row));
+        state.refreshing_selection.set(false);
+        state
+            .selected_messages
+            .replace([messages[0].id, messages[1].id].into_iter().collect());
+        update_selection_summary(&state);
+        pump(Duration::from_millis(200));
+        assert!(state.selection_bar.is_visible(), "selection bar visible");
+        let middle_w = state.middle.width() as f32;
+        let middle_h = state.middle.height() as f32;
+        for label in ["Read", "Unread", "Star", "Archive", "Trash", "Clear"] {
+            let button = find_button(state.selection_bar.upcast_ref(), label);
+            let mb = button
+                .compute_bounds(&state.middle)
+                .unwrap_or_else(|| panic!("no middle bounds for selection button '{label}'"));
+            assert!(
+                mb.x() >= -0.5
+                    && mb.y() >= -0.5
+                    && mb.x() + mb.width() <= middle_w + 1.0
+                    && mb.y() + mb.height() <= middle_h + 1.0,
+                "selection button '{label}' bounds ({},{},{}x{}) outside middle ({middle_w}x{middle_h}) on monitor {mon_w}x{mon_h}",
+                mb.x(),
+                mb.y(),
+                mb.width(),
+                mb.height()
+            );
+        }
+        assert_dialog_and_buttons_fit(
+            state.window.upcast_ref(),
+            state.selection_bar.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Read", "Unread", "Star", "Archive", "Trash", "Clear"],
+        );
+        save_shot(&state.window, "laptop-multiselect");
+
+        // Clear multi-select and verify reader action buttons.
+        clear_selected_rows(&state);
+        state.selected_message.replace(Some(msg.id));
+        render_reader(&state, Some(msg.clone()));
         pump(Duration::from_millis(250));
         assert_dialog_and_buttons_fit(
             state.window.upcast_ref(),
