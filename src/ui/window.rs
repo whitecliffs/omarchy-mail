@@ -170,16 +170,19 @@ pub fn build_window(application: &adw::Application) {
         Vec::new()
     };
 
+    let (default_width, default_height) = main_window_default_size();
     let window = adw::ApplicationWindow::builder()
         .application(application)
         .title("Omarchy Mail")
-        .default_width(1440)
-        .default_height(900)
+        .default_width(default_width)
+        .default_height(default_height)
         .build();
     window.add_css_class("omarchy-mail-window");
 
     let status = gtk::Label::new(Some("Ready"));
     status.add_css_class("mail-status");
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status.set_max_width_chars(36);
     status.set_margin_start(12);
     status.set_margin_end(12);
 
@@ -343,7 +346,9 @@ pub fn build_window(application: &adw::Application) {
     // route into the reader without keeping a second source of truth.
     let reader_pane = build_middle_and_reader(state.clone(), &middle);
     content.set_end_child(Some(&reader_pane));
-    connect_pane_persistence(&state, &content, &reader_pane);
+    let applying_layout = Rc::new(Cell::new(false));
+    let last_layout_width = Rc::new(Cell::new(0));
+    connect_pane_persistence(&state, &content, &reader_pane, applying_layout.clone());
     let state_for_undo = state.clone();
     state
         .undo_button
@@ -386,11 +391,33 @@ pub fn build_window(application: &adw::Application) {
     connect_keyboard_shortcuts(&state);
     let state_for_size = state.clone();
     let window_for_size = window.clone();
+    let content_for_size = content.clone();
+    let reader_pane_for_size = reader_pane.clone();
+    let applying_for_size = applying_layout.clone();
+    let last_width_for_size = last_layout_width.clone();
     glib::timeout_add_local(Duration::from_millis(250), move || {
-        apply_responsive_layout(&state_for_size, window_for_size.width());
+        let width = window_for_size.width();
+        apply_responsive_layout(&state_for_size, width);
+        clamp_panes_for_width(
+            &state_for_size,
+            &content_for_size,
+            &reader_pane_for_size,
+            width,
+            &applying_for_size,
+            &last_width_for_size,
+        );
         glib::ControlFlow::Continue
     });
-    apply_responsive_layout(&state, window.width());
+    let initial_width = window.width();
+    apply_responsive_layout(&state, initial_width);
+    clamp_panes_for_width(
+        &state,
+        &content,
+        &reader_pane,
+        initial_width,
+        &applying_layout,
+        &last_layout_width,
+    );
     window.present();
     listen_for_monitor_reports(state.clone(), monitor_receiver);
     listen_for_outbox_reports(state.clone(), outbox_receiver);
@@ -591,13 +618,15 @@ fn connect_pane_persistence(
     state: &Rc<AppState>,
     sidebar_pane: &gtk::Paned,
     message_pane: &gtk::Paned,
+    applying_layout: Rc<Cell<bool>>,
 ) {
     let pending_sidebar = Rc::new(RefCell::new(None));
     let state_for_sidebar = state.clone();
     let pending_for_sidebar = pending_sidebar.clone();
     let sidebar_pane_for_timer = sidebar_pane.clone();
+    let applying_for_sidebar = applying_layout.clone();
     sidebar_pane.connect_position_notify(move |_| {
-        if pending_for_sidebar.borrow().is_some() {
+        if applying_for_sidebar.get() || pending_for_sidebar.borrow().is_some() {
             return;
         }
         let state = state_for_sidebar.clone();
@@ -625,8 +654,9 @@ fn connect_pane_persistence(
     let state_for_message = state.clone();
     let pending_for_message = pending_message.clone();
     let message_pane_for_timer = message_pane.clone();
+    let applying_for_message = applying_layout;
     message_pane.connect_position_notify(move |_| {
-        if pending_for_message.borrow().is_some() {
+        if applying_for_message.get() || pending_for_message.borrow().is_some() {
             return;
         }
         let state = state_for_message.clone();
@@ -652,6 +682,7 @@ fn connect_pane_persistence(
 }
 
 fn apply_responsive_layout(state: &Rc<AppState>, width: i32) {
+    let prev_narrow = state.narrow_mode.get();
     let narrow = width > 0 && width < 980;
     let mobile = width > 0 && width < 700;
     if mobile != state.mobile_mode.get() {
@@ -671,6 +702,172 @@ fn apply_responsive_layout(state: &Rc<AppState>, width: i32) {
         state.middle.set_visible(true);
         state.reader.set_visible(true);
     }
+    if narrow != prev_narrow && state.selected_message.borrow().is_some() {
+        rerender_selected_reader(state);
+    }
+}
+
+fn clamp_panes_for_width(
+    state: &Rc<AppState>,
+    sidebar_pane: &gtk::Paned,
+    message_pane: &gtk::Paned,
+    width: i32,
+    applying_layout: &Rc<Cell<bool>>,
+    last_width: &Rc<Cell<i32>>,
+) {
+    if width <= 0 || width == last_width.get() {
+        return;
+    }
+    let (sidebar_w, middle_w) = {
+        let prefs = state.preferences.borrow();
+        responsive_pane_widths(width, prefs.sidebar_width, prefs.message_list_width)
+    };
+    applying_layout.set(true);
+    sidebar_pane.set_position(sidebar_w);
+    message_pane.set_position(middle_w);
+    applying_layout.set(false);
+    last_width.set(width);
+}
+
+fn clamp_dialog_width(preferred_width: i32, monitor_width: i32) -> i32 {
+    if monitor_width <= 0 {
+        return preferred_width;
+    }
+    let max_w = (monitor_width - 48)
+        .min((monitor_width * 92) / 100)
+        .max(320)
+        .min(monitor_width);
+    preferred_width.min(max_w)
+}
+
+fn clamp_dialog_size(
+    preferred_width: i32,
+    preferred_height: i32,
+    monitor_width: i32,
+    monitor_height: i32,
+) -> (i32, i32) {
+    let w = clamp_dialog_width(preferred_width, monitor_width);
+    let h = if monitor_height <= 0 {
+        preferred_height
+    } else {
+        let max_h = (monitor_height - 96)
+            .min((monitor_height * 86) / 100)
+            .max(300)
+            .min(monitor_height);
+        preferred_height.min(max_h)
+    };
+    (w, h)
+}
+
+fn clamp_main_window_size(
+    preferred_width: i32,
+    preferred_height: i32,
+    monitor_width: i32,
+    monitor_height: i32,
+) -> (i32, i32) {
+    let w = if monitor_width <= 0 {
+        preferred_width
+    } else {
+        let max_w = (monitor_width - 48)
+            .min((monitor_width * 94) / 100)
+            .max(360)
+            .min(monitor_width);
+        preferred_width.min(max_w)
+    };
+    let h = if monitor_height <= 0 {
+        preferred_height
+    } else {
+        let max_h = (monitor_height - 80)
+            .min((monitor_height * 90) / 100)
+            .max(360)
+            .min(monitor_height);
+        preferred_height.min(max_h)
+    };
+    (w, h)
+}
+
+fn responsive_pane_widths(window_width: i32, pref_sidebar: i32, pref_middle: i32) -> (i32, i32) {
+    if window_width <= 0 {
+        return (pref_sidebar.clamp(220, 420), pref_middle.clamp(300, 900));
+    }
+    if window_width >= 980 {
+        let max_sidebar = ((window_width * 21) / 100).clamp(180, 420);
+        let sidebar = pref_sidebar.clamp(180, max_sidebar);
+        let remaining = (window_width - sidebar).max(0);
+        let min_reader = if window_width >= 1060 { 520 } else { 490 };
+        let max_middle = (remaining - min_reader).clamp(260, 900);
+        let middle = pref_middle.clamp(260, max_middle);
+        (sidebar, middle)
+    } else if window_width >= 700 {
+        let max_sidebar = ((window_width * 30) / 100).clamp(180, 300);
+        let sidebar = pref_sidebar.clamp(180, max_sidebar);
+        (sidebar, pref_middle.clamp(260, 900))
+    } else {
+        let max_sidebar = ((window_width * 40) / 100).clamp(180, 260);
+        let sidebar = pref_sidebar.clamp(180, max_sidebar);
+        (sidebar, pref_middle.clamp(260, 900))
+    }
+}
+
+fn monitor_bounds_for_window(window: &impl IsA<gtk::Window>) -> Option<(i32, i32)> {
+    let window = window.as_ref();
+    let display = gtk::prelude::WidgetExt::display(window);
+    let monitor = gtk::prelude::NativeExt::surface(window)
+        .and_then(|surface| display.monitor_at_surface(&surface))
+        .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>());
+    if let Some(monitor) = monitor {
+        let rect = monitor.geometry();
+        if rect.width() > 0 && rect.height() > 0 {
+            return Some((rect.width(), rect.height()));
+        }
+    }
+    if window.width() > 0 && window.height() > 0 {
+        return Some((window.width(), window.height()));
+    }
+    None
+}
+
+fn primary_monitor_bounds() -> Option<(i32, i32)> {
+    let display = gdk::Display::default()?;
+    let monitor = display.monitors().item(0).and_downcast::<gdk::Monitor>()?;
+    let rect = monitor.geometry();
+    (rect.width() > 0 && rect.height() > 0).then_some((rect.width(), rect.height()))
+}
+
+fn dialog_default_size(
+    parent: &impl IsA<gtk::Window>,
+    preferred_w: i32,
+    preferred_h: i32,
+) -> (i32, i32) {
+    match monitor_bounds_for_window(parent) {
+        Some((mon_w, mon_h)) => clamp_dialog_size(preferred_w, preferred_h, mon_w, mon_h),
+        None => (preferred_w, preferred_h),
+    }
+}
+
+fn dialog_default_width(parent: &impl IsA<gtk::Window>, preferred_w: i32) -> i32 {
+    match monitor_bounds_for_window(parent) {
+        Some((mon_w, _)) => clamp_dialog_width(preferred_w, mon_w),
+        None => preferred_w,
+    }
+}
+
+fn main_window_default_size() -> (i32, i32) {
+    match primary_monitor_bounds() {
+        Some((mon_w, mon_h)) => clamp_main_window_size(1440, 900, mon_w, mon_h),
+        None => (1440, 900),
+    }
+}
+
+fn horizontal_action_strip(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .propagate_natural_width(false)
+        .hexpand(true)
+        .child(child)
+        .build()
 }
 
 fn connect_keyboard_shortcuts(state: &Rc<AppState>) {
@@ -817,6 +1014,9 @@ fn build_selection_bar() -> (
     count.add_css_class("mail-reader-meta");
     bar.append(&count);
 
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    actions.set_halign(gtk::Align::End);
+    actions.set_hexpand(true);
     let mark_read = gtk::Button::with_label("Read");
     mark_read.set_tooltip_text(Some("Mark selected messages as read"));
     let mark_unread = gtk::Button::with_label("Unread");
@@ -832,8 +1032,9 @@ fn build_selection_bar() -> (
     clear.set_tooltip_text(Some("Clear message selection"));
     for button in [&mark_read, &mark_unread, &star, &archive, &trash, &clear] {
         button.set_has_frame(false);
-        bar.append(button);
+        actions.append(button);
     }
+    bar.append(&horizontal_action_strip(&actions));
     bar.set_visible(false);
     (
         bar,
@@ -1442,12 +1643,13 @@ fn open_planner_window(state: Rc<AppState>, tab: PlannerTab, _linked_message: Op
         return;
     }
     start_calendar_sync(state.clone());
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 860, 620);
     let window = adw::Window::builder()
         .transient_for(&state.window)
         .modal(false)
         .title("Planner")
-        .default_width(860)
-        .default_height(620)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     window.add_css_class("mail-dialog");
 
@@ -1733,7 +1935,7 @@ fn render_calendar_month(
         cell.set_margin_end(2);
         cell.set_margin_top(2);
         cell.set_margin_bottom(2);
-        cell.add_css_class("mail-message-row");
+        cell.add_css_class("planner-day-cell");
         let number = gtk::Label::new(Some(&day.to_string()));
         number.set_xalign(0.0);
         if date == Local::now().date_naive() {
@@ -1806,7 +2008,12 @@ fn render_calendar_month(
         });
         cell.add_controller(click);
     }
-    calendar.append(&grid);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&grid)
+        .build();
+    calendar.append(&scroll);
 }
 
 fn event_date(event: &CalendarEvent) -> Option<NaiveDate> {
@@ -1944,10 +2151,10 @@ fn planner_notes_editor(label: &str, value: &str) -> (gtk::Box, gtk::TextView) {
     let editor = gtk::TextView::new();
     editor.set_wrap_mode(gtk::WrapMode::WordChar);
     editor.set_vexpand(true);
-    editor.set_size_request(-1, 150);
     editor.buffer().set_text(value);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .min_content_height(100)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&editor)
         .build();
@@ -2147,6 +2354,7 @@ fn open_calendar_event_dialog(
         .as_ref()
         .and_then(|event| NaiveDate::parse_from_str(event.ends_at.get(..10)?, "%Y-%m-%d").ok())
         .or(preset_date);
+    let (dialog_w, dialog_h) = dialog_default_size(&planner, 500, 660);
     let dialog = adw::Window::builder()
         .transient_for(&planner)
         .modal(true)
@@ -2155,8 +2363,8 @@ fn open_calendar_event_dialog(
         } else {
             "New calendar event"
         })
-        .default_width(500)
-        .default_height(700)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     root.set_margin_start(24);
@@ -2217,11 +2425,18 @@ fn open_calendar_event_dialog(
         .or_else(|| todo.as_ref().map(|todo| todo.notes.as_str()))
         .unwrap_or_default();
     let (notes_row, notes) = planner_notes_editor("Notes", notes_value);
-    root.append(&title_row);
-    root.append(&starts_date_row);
-    root.append(&ends_date_row);
-    root.append(&location_row);
-    root.append(&notes_row);
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    form.append(&title_row);
+    form.append(&starts_date_row);
+    form.append(&ends_date_row);
+    form.append(&location_row);
+    form.append(&notes_row);
+    let form_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&form)
+        .build();
+    root.append(&form_scroll);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     let cancel = gtk::Button::with_label("Cancel");
@@ -2310,6 +2525,7 @@ fn open_todo_dialog(
     return_to_planner: bool,
     existing_todo: Option<TodoItem>,
 ) {
+    let (dialog_w, dialog_h) = dialog_default_size(&planner, 500, 420);
     let dialog = adw::Window::builder()
         .transient_for(&planner)
         .modal(true)
@@ -2318,8 +2534,8 @@ fn open_todo_dialog(
         } else {
             "New todo"
         })
-        .default_width(500)
-        .default_height(360)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     root.set_margin_start(24);
@@ -2348,9 +2564,16 @@ fn open_todo_dialog(
         .map(|todo| todo.notes.as_str())
         .unwrap_or_default();
     let (notes_row, notes) = planner_notes_editor("Notes", notes_value);
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
     for row in [title_row, due_row, notes_row] {
-        root.append(&row);
+        form.append(&row);
     }
+    let form_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&form)
+        .build();
+    root.append(&form_scroll);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     let cancel = gtk::Button::with_label("Cancel");
@@ -2719,12 +2942,13 @@ fn open_empty_trash_dialog(state: Rc<AppState>) {
     } else {
         format!("{} enabled accounts", accounts.len())
     };
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 460, 260);
     let window = adw::Window::builder()
         .transient_for(&state.window)
         .modal(true)
         .title("Empty Trash")
-        .default_width(460)
-        .default_height(260)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     window.add_css_class("mail-dialog");
 
@@ -4180,6 +4404,7 @@ fn open_rename_folder_dialog(state: Rc<AppState>, folder: MailFolder) {
 
 fn open_folder_name_dialog(state: Rc<AppState>, account_id: i64, existing: Option<MailFolder>) {
     let renaming = existing.is_some();
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 460, 260);
     let window = adw::Window::builder()
         .transient_for(&state.window)
         .modal(true)
@@ -4188,8 +4413,8 @@ fn open_folder_name_dialog(state: Rc<AppState>, account_id: i64, existing: Optio
         } else {
             "Create folder"
         })
-        .default_width(460)
-        .default_height(260)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     window.add_css_class("mail-dialog");
 
@@ -4292,12 +4517,13 @@ fn open_folder_name_dialog(state: Rc<AppState>, account_id: i64, existing: Optio
 }
 
 fn open_delete_folder_dialog(state: Rc<AppState>, folder: MailFolder) {
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 460, 260);
     let window = adw::Window::builder()
         .transient_for(&state.window)
         .modal(true)
         .title("Delete folder")
-        .default_width(460)
-        .default_height(260)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     window.add_css_class("mail-dialog");
 
@@ -5104,14 +5330,16 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
     clear(&state.reader);
     if let Some(message) = message {
         let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .hexpand(true)
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.set_margin_start(34);
-        content.set_margin_end(34);
-        content.set_margin_top(30);
-        content.set_margin_bottom(34);
+        let h_margin = if state.narrow_mode.get() { 18 } else { 24 };
+        content.set_margin_start(h_margin);
+        content.set_margin_end(h_margin);
+        content.set_margin_top(22);
+        content.set_margin_bottom(22);
 
         if state.narrow_mode.get() {
             let back = icon_button("go-previous-symbolic", "Back to messages");
@@ -5130,6 +5358,7 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
         let subject = gtk::Label::new(Some(&message.subject));
         subject.set_xalign(0.0);
         subject.set_wrap(true);
+        subject.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         subject.add_css_class("mail-reader-subject");
         content.append(&subject);
 
@@ -5141,6 +5370,7 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
             message.sender_name.as_str()
         };
         let sender = gtk::Label::new(Some(sender_name));
+        sender.set_ellipsize(gtk::pango::EllipsizeMode::End);
         sender.add_css_class("mail-reader-sender");
         sender_line.append(&sender);
         let sender_address = if message.folder == "Drafts" {
@@ -5149,6 +5379,7 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
             format!("<{}>", message.sender_email)
         };
         let email = gtk::Label::new(Some(&sender_address));
+        email.set_ellipsize(gtk::pango::EllipsizeMode::End);
         email.add_css_class("mail-reader-meta");
         sender_line.append(&email);
         let date = gtk::Label::new(Some(&format_message_datetime_with_format(
@@ -5163,6 +5394,8 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
 
         let recipients = gtk::Label::new(Some(&format!("To {}", message.recipients)));
         recipients.set_xalign(0.0);
+        recipients.set_wrap(true);
+        recipients.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         recipients.add_css_class("mail-reader-meta");
         content.append(&recipients);
 
@@ -5188,7 +5421,6 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
             append_outbox_controls(&content, state, &send);
         } else if message.folder == "Drafts" {
             let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            actions.set_margin_top(20);
 
             let edit = icon_button("document-edit-symbolic", "Continue editing this draft");
             edit.set_label("Edit draft");
@@ -5210,10 +5442,12 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
             let draft_id = message.id;
             delete.connect_clicked(move |_| delete_local_message(&state_for_delete, draft_id));
             actions.append(&delete);
-            content.append(&actions);
+            let actions_strip = horizontal_action_strip(&actions);
+            actions_strip.set_margin_top(20);
+            content.append(&actions_strip);
         } else {
             let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            actions.set_margin_top(20);
+            actions.add_css_class("mail-reader-actions");
             let reader_message_id = message.id;
             for (label, icon) in [
                 ("Reply", "mail-reply-sender-symbolic"),
@@ -5280,7 +5514,7 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
             });
             // Secondary tools sit on their own row so the main actions never overflow.
             let secondary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            secondary.set_margin_top(6);
+            secondary.add_css_class("mail-reader-actions");
             secondary.append(&calendar);
             let message_for_todo = message.clone();
             let state_for_todo = state.clone();
@@ -5297,8 +5531,12 @@ fn render_reader(state: &Rc<AppState>, message: Option<Message>) {
             });
             secondary.append(&todo);
             extras::append_message_tools(&secondary, &content, state, &message);
-            content.append(&actions);
-            content.append(&secondary);
+            let actions_strip = horizontal_action_strip(&actions);
+            actions_strip.set_margin_top(20);
+            content.append(&actions_strip);
+            let secondary_strip = horizontal_action_strip(&secondary);
+            secondary_strip.set_margin_top(6);
+            content.append(&secondary_strip);
         }
 
         let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
@@ -5443,7 +5681,6 @@ fn append_outbox_controls(content: &gtk::Box, state: &Rc<AppState>, send: &Pendi
     }
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    actions.set_margin_top(18);
     let retry = gtk::Button::with_label(if scheduled.is_some() {
         "Send now"
     } else {
@@ -5487,7 +5724,9 @@ fn append_outbox_controls(content: &gtk::Box, state: &Rc<AppState>, send: &Pendi
     });
     actions.append(&retry);
     actions.append(&delete);
-    content.append(&actions);
+    let actions_strip = horizontal_action_strip(&actions);
+    actions_strip.set_margin_top(18);
+    content.append(&actions_strip);
 }
 
 fn append_message_content(content: &gtk::Box, state: &Rc<AppState>, message: &Message) {
@@ -6790,20 +7029,23 @@ fn start_oauth_authorization(
 }
 
 fn open_account_editor(state: Rc<AppState>, original: Account) {
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 620, 720);
+    let compact = dialog_h < 560;
     let window = adw::Window::builder()
         .transient_for(&state.window)
         .modal(true)
         .title("Edit email account")
-        .default_width(620)
-        .default_height(720)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     window.add_css_class("mail-dialog");
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.set_margin_start(28);
-    root.set_margin_end(28);
-    root.set_margin_top(26);
-    root.set_margin_bottom(26);
+    let (h_margin, v_margin) = if compact { (18, 16) } else { (28, 24) };
+    root.set_margin_start(h_margin);
+    root.set_margin_end(h_margin);
+    root.set_margin_top(v_margin);
+    root.set_margin_bottom(v_margin);
 
     let title = gtk::Label::new(Some("Edit email account"));
     title.set_xalign(0.0);
@@ -7046,20 +7288,23 @@ fn open_account_editor(state: Rc<AppState>, original: Account) {
 }
 
 fn open_account_dialog(state: Rc<AppState>) {
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 560, 620);
+    let compact = dialog_h < 560;
     let dialog = adw::Window::builder()
         .transient_for(&state.window)
         .modal(true)
         .title("Add email account")
-        .default_width(560)
-        .default_height(620)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     dialog.add_css_class("mail-dialog");
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.set_margin_start(28);
-    root.set_margin_end(28);
-    root.set_margin_top(26);
-    root.set_margin_bottom(26);
+    let (h_margin, v_margin) = if compact { (18, 16) } else { (28, 24) };
+    root.set_margin_start(h_margin);
+    root.set_margin_end(h_margin);
+    root.set_margin_top(v_margin);
+    root.set_margin_bottom(v_margin);
     let title = gtk::Label::new(Some("Add email account"));
     title.set_xalign(0.0);
     title.add_css_class("mail-reader-subject");
@@ -7071,8 +7316,16 @@ fn open_account_dialog(state: Rc<AppState>) {
     hint.set_wrap(true);
     hint.add_css_class("mail-empty-body");
     hint.set_margin_top(6);
-    hint.set_margin_bottom(20);
+    hint.set_margin_bottom(if compact { 12 } else { 20 });
     root.append(&hint);
+
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let form_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&form)
+        .build();
+    root.append(&form_scroll);
 
     let email = gtk::Entry::builder()
         .placeholder_text("you@example.com")
@@ -7087,9 +7340,9 @@ fn open_account_dialog(state: Rc<AppState>) {
         .hexpand(true)
         .build();
     password.set_visibility(false);
-    root.append(&form_row("Email address", &email));
-    root.append(&form_row("Display name", &display_name));
-    root.append(&form_row("Password / token", &password));
+    form.append(&form_row("Email address", &email));
+    form.append(&form_row("Display name", &display_name));
+    form.append(&form_row("Password / token", &password));
 
     let advanced = gtk::Expander::new(Some("Connection details"));
     advanced.set_margin_top(12);
@@ -7166,14 +7419,14 @@ fn open_account_dialog(state: Rc<AppState>) {
     note.add_css_class("mail-empty-body");
     details.append(&note);
     advanced.set_child(Some(&details));
-    root.append(&advanced);
+    form.append(&advanced);
 
     let oauth_button = gtk::Button::with_label("Authorize in browser…");
     oauth_button.set_halign(gtk::Align::Start);
     oauth_button.add_css_class("mail-secondary-button");
     oauth_button.set_margin_top(12);
     oauth_button.set_visible(false);
-    root.append(&oauth_button);
+    form.append(&oauth_button);
 
     let oauth_button_for_imap = oauth_button.clone();
     let email_for_imap_oauth = email.clone();
@@ -7514,12 +7767,13 @@ fn open_unsaved_settings_warning(
         return;
     }
 
+    let (dialog_w, dialog_h) = dialog_default_size(&settings_window, 420, 220);
     let warning = adw::Window::builder()
         .transient_for(&settings_window)
         .modal(true)
         .title("Unsaved changes")
-        .default_width(420)
-        .default_height(220)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     warning.add_css_class("mail-settings-confirmation");
 
@@ -8460,12 +8714,14 @@ fn open_settings(state: Rc<AppState>) {
         dirty: Cell::new(false),
         warning_open: Cell::new(false),
     });
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 640, 720);
+    let compact = dialog_h < 560;
     let window = adw::Window::builder()
         .transient_for(&state.window)
         .modal(true)
         .title("Omarchy Mail settings")
-        .default_width(640)
-        .default_height(720)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     window.add_css_class("mail-settings-window");
     let save_button = gtk::Button::with_label("Save Changes");
@@ -8478,11 +8734,11 @@ fn open_settings(state: Rc<AppState>) {
     settings_status.add_css_class("mail-status");
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("mail-settings-root");
-    root.set_spacing(16);
-    root.set_margin_start(28);
-    root.set_margin_end(28);
-    root.set_margin_top(24);
-    root.set_margin_bottom(26);
+    root.set_spacing(if compact { 10 } else { 16 });
+    root.set_margin_start(if compact { 18 } else { 28 });
+    root.set_margin_end(if compact { 18 } else { 28 });
+    root.set_margin_top(if compact { 16 } else { 24 });
+    root.set_margin_bottom(if compact { 16 } else { 26 });
     let title = gtk::Label::new(Some("Settings"));
     title.set_xalign(0.0);
     title.add_css_class("mail-reader-subject");
@@ -9342,7 +9598,7 @@ fn open_composer_link_dialog(
         .transient_for(parent)
         .modal(true)
         .title("Add link")
-        .default_width(420)
+        .default_width(dialog_default_width(parent, 420))
         .build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_spacing(10);
@@ -9518,18 +9774,21 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
         "New message"
     };
 
+    let (dialog_w, dialog_h) = dialog_default_size(&state.window, 760, 620);
+    let compact = dialog_h < 560;
     let window = adw::Window::builder()
         .transient_for(&state.window)
         .modal(true)
         .title(compose_title)
-        .default_width(760)
-        .default_height(620)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.set_margin_start(26);
-    root.set_margin_end(26);
-    root.set_margin_top(24);
-    root.set_margin_bottom(24);
+    let (h_margin, v_margin) = if compact { (16, 14) } else { (24, 18) };
+    root.set_margin_start(h_margin);
+    root.set_margin_end(h_margin);
+    root.set_margin_top(v_margin);
+    root.set_margin_bottom(v_margin);
     let title = gtk::Label::new(Some(compose_title));
     title.set_xalign(0.0);
     title.add_css_class("mail-reader-subject");
@@ -9580,16 +9839,17 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     cc.set_text(&initial_cc);
     bcc.set_text(&initial_bcc);
     subject.set_text(&initial_subject);
-    root.append(&to);
-    let recipient_options = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    recipient_options.set_margin_top(6);
+    to.set_hexpand(true);
     let cc_toggle = gtk::ToggleButton::with_label("Cc");
     let bcc_toggle = gtk::ToggleButton::with_label("Bcc");
     cc_toggle.set_active(!initial_cc.trim().is_empty());
     bcc_toggle.set_active(!initial_bcc.trim().is_empty());
-    recipient_options.append(&cc_toggle);
-    recipient_options.append(&bcc_toggle);
-    root.append(&recipient_options);
+    let to_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    to_row.set_margin_top(8);
+    to_row.append(&to);
+    to_row.append(&cc_toggle);
+    to_row.append(&bcc_toggle);
+    root.append(&to_row);
     let cc_row = form_row("Cc", &cc);
     let bcc_row = form_row("Bcc", &bcc);
     cc_row.set_visible(cc_toggle.is_active());
@@ -9597,10 +9857,10 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     root.append(&cc_row);
     root.append(&bcc_row);
     root.append(&subject);
-    for entry in [&to, &cc, &bcc, &subject] {
+    for entry in [&cc, &bcc, &subject] {
         entry.set_hexpand(true);
-        entry.set_margin_top(8);
     }
+    subject.set_margin_top(8);
     let contacts = extras::load_contacts(&state);
     for entry in [&to, &cc, &bcc] {
         extras::attach_address_completion(entry, contacts.clone());
@@ -9617,8 +9877,8 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     body.add_css_class("mail-compose-body");
     body.set_wrap_mode(gtk::WrapMode::WordChar);
     body.set_vexpand(true);
-    body.set_top_margin(16);
-    body.set_bottom_margin(16);
+    body.set_top_margin(12);
+    body.set_bottom_margin(12);
     body.set_left_margin(12);
     body.set_right_margin(12);
     let formatting = build_composer_formatting(&body.buffer());
@@ -9627,10 +9887,10 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     } else {
         body.buffer().set_text(&initial_body);
     }
+    let start_iter = body.buffer().start_iter();
+    body.buffer().place_cursor(&start_iter);
 
     let format_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    format_toolbar.set_margin_top(12);
-    format_toolbar.set_margin_bottom(2);
     let format_label = gtk::Label::new(Some("Format"));
     format_label.add_css_class("mail-reader-meta");
     let format_selector = gtk::DropDown::from_strings(&["Plain text", "HTML"]);
@@ -9663,8 +9923,20 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     for button in [&bold, &italic, &underline, &bullet, &link] {
         button.set_sensitive(format_controls_enabled);
     }
-    root.append(&format_toolbar);
-    root.append(&body);
+    let format_strip = horizontal_action_strip(&format_toolbar);
+    format_strip.set_margin_top(if compact { 8 } else { 10 });
+    format_strip.set_margin_bottom(4);
+    root.append(&format_strip);
+    let body_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .hexpand(true)
+        .min_content_height(if compact { 60 } else { 120 })
+        .child(&body)
+        .build();
+    body_scroll.add_css_class("mail-compose-body-scroll");
+    root.append(&body_scroll);
     let attachment_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(
         initial_attachments
             .iter()
@@ -9691,7 +9963,10 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     };
     let attachment_list = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     attachment_list.set_hexpand(true);
-    root.append(&attachment_list);
+    let attachment_scroll = horizontal_action_strip(&attachment_list);
+    attachment_scroll.set_margin_top(8);
+    attachment_scroll.set_visible(!attachment_paths.borrow().is_empty());
+    root.append(&attachment_scroll);
     for attachment in &initial_attachments {
         if attachment_available(attachment) {
             append_attachment_chip(&attachment_list, &attachment.filename);
@@ -9700,10 +9975,14 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     let compose_status = gtk::Label::new(None);
     compose_status.set_xalign(0.0);
     compose_status.set_wrap(true);
+    compose_status.set_margin_top(6);
+    compose_status.set_visible(false);
     compose_status.add_css_class("mail-status");
+    compose_status.connect_notify_local(Some("label"), |label, _| {
+        label.set_visible(!label.text().is_empty());
+    });
     root.append(&compose_status);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    toolbar.add_css_class("mail-compose-toolbar");
     let attach = gtk::Button::with_label("Attach file");
     let draft = gtk::Button::with_label("Save draft");
     let cancel = gtk::Button::with_label("Cancel");
@@ -9717,7 +9996,11 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     toolbar.append(&send_later);
     toolbar.append(&send);
     toolbar.set_halign(gtk::Align::End);
-    root.append(&toolbar);
+    toolbar.set_hexpand(true);
+    let toolbar_strip = horizontal_action_strip(&toolbar);
+    toolbar_strip.add_css_class("mail-compose-toolbar");
+    toolbar_strip.set_margin_top(10);
+    root.append(&toolbar_strip);
 
     let close_for_cancel = close_composer.clone();
     cancel.connect_clicked(move |_| close_for_cancel());
@@ -9741,11 +10024,13 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
     let window_for_attach = window.clone();
     let paths_for_attach = attachment_paths.clone();
     let list_for_attach = attachment_list.clone();
+    let scroll_for_attach = attachment_scroll.clone();
     let status_for_attach = compose_status.clone();
     attach.connect_clicked(move |_| {
         let dialog = file_dialog.clone();
         let paths = paths_for_attach.clone();
         let list = list_for_attach.clone();
+        let attachment_scroll = scroll_for_attach.clone();
         let status = status_for_attach.clone();
         dialog.open(
             Some(&window_for_attach),
@@ -9763,6 +10048,7 @@ fn open_compose_with_context(state: Rc<AppState>, context: Option<ComposeContext
                         .to_string();
                     paths.borrow_mut().push(path);
                     append_attachment_chip(&list, &name);
+                    attachment_scroll.set_visible(true);
                     status.set_text("Attachment added");
                 }
                 Err(error) if error.matches(gio::IOErrorEnum::Cancelled) => {}
@@ -10458,6 +10744,9 @@ fn clear(widget: &impl IsA<gtk::Widget>) {
 
 fn set_status(state: &AppState, message: &str) {
     state.status.set_text(message);
+    state
+        .status
+        .set_tooltip_text((!message.is_empty()).then_some(message));
 }
 
 #[cfg(test)]
@@ -11160,5 +11449,501 @@ mod tests {
                 ..filters
             }
         ));
+    }
+
+    #[test]
+    fn clamps_dialog_and_main_window_sizes_to_laptop_monitors() {
+        // Desktop monitors keep preferred sizes unchanged.
+        assert_eq!(clamp_dialog_size(760, 620, 2560, 1440), (760, 620));
+        assert_eq!(clamp_dialog_size(640, 720, 1920, 1080), (640, 720));
+        assert_eq!(clamp_main_window_size(1440, 900, 2560, 1440), (1440, 900));
+        assert_eq!(clamp_main_window_size(1440, 900, 1920, 1080), (1440, 900));
+
+        // Laptop and HiDPI-scaled monitors clamp dialogs and main window cleanly.
+        for (mon_w, mon_h) in [
+            (1280, 800),
+            (1366, 768),
+            (1280, 720),
+            (1200, 675),
+            (960, 540),
+        ] {
+            let (dw, dh) = clamp_dialog_size(760, 620, mon_w, mon_h);
+            assert!(dw <= mon_w && dw > 0, "dialog w={dw} > mon_w={mon_w}");
+            assert!(dh <= mon_h && dh > 0, "dialog h={dh} > mon_h={mon_h}");
+
+            let (sw, sh) = clamp_dialog_size(640, 720, mon_w, mon_h);
+            assert!(
+                sw <= mon_w && sh < mon_h,
+                "settings ({sw},{sh}) for ({mon_w},{mon_h})"
+            );
+
+            let (mw, mh) = clamp_main_window_size(1440, 900, mon_w, mon_h);
+            assert!(
+                mw < mon_w && mh < mon_h,
+                "main ({mw},{mh}) for ({mon_w},{mon_h})"
+            );
+        }
+        assert_eq!(clamp_dialog_size(760, 620, 960, 540), (760, 444));
+        assert_eq!(clamp_dialog_width(420, 320), 320);
+        assert_eq!(clamp_dialog_size(760, 620, 0, 0), (760, 620));
+    }
+
+    #[test]
+    fn clamps_pane_widths_for_narrow_and_laptop_screens() {
+        // Desktop width preserves saved desktop preferences.
+        assert_eq!(responsive_pane_widths(1920, 320, 520), (320, 520));
+        assert_eq!(responsive_pane_widths(1440, 258, 440), (258, 440));
+
+        // Oversized desktop widths restored on laptop screens leave room for all reader actions.
+        for width in [1280, 1128, 980] {
+            let (sidebar, middle) = responsive_pane_widths(width, 380, 750);
+            let min_expected = if width >= 1060 { 520 } else { 490 };
+            assert!(
+                width - sidebar - middle >= min_expected,
+                "width={width} sidebar={sidebar} middle={middle} left {} (< {min_expected})",
+                width - sidebar - middle
+            );
+        }
+
+        // Narrow (2-pane) and mobile modes clamp sidebar cleanly.
+        let (narrow_sidebar, _) = responsive_pane_widths(850, 380, 750);
+        assert!(narrow_sidebar <= 255);
+        let (mobile_sidebar, _) = responsive_pane_widths(600, 380, 750);
+        assert!(mobile_sidebar <= 240);
+    }
+
+    #[test]
+    #[ignore = "Requires a GTK display; verifies dialogs and reply buttons stay on-screen on laptop displays"]
+    fn gtk_dialogs_and_reply_buttons_fit_on_laptop_screens() {
+        adw::init().unwrap();
+        theme::install();
+        let pump = |duration| {
+            let until = std::time::Instant::now() + duration;
+            while std::time::Instant::now() < until {
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (mon_w, mon_h) = primary_monitor_bounds().expect("primary monitor bounds");
+
+        fn collect_widgets<T: IsA<gtk::Widget>>(widget: &gtk::Widget, out: &mut Vec<T>) {
+            if let Ok(found) = widget.clone().downcast::<T>() {
+                out.push(found);
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                collect_widgets(&current, out);
+                child = current.next_sibling();
+            }
+        }
+
+        fn find_button(search_root: &gtk::Widget, label: &str) -> gtk::Button {
+            find_widget::<gtk::Button>(search_root, &|button| {
+                button.is_visible()
+                    && (button.label().as_deref() == Some(label)
+                        || find_widget::<gtk::Label>(button.upcast_ref(), &|l| l.text() == label)
+                            .is_some())
+            })
+            .unwrap_or_else(|| panic!("missing button '{label}'"))
+        }
+
+        fn assert_dialog_and_buttons_fit(
+            window: &gtk::Window,
+            search_root: &gtk::Widget,
+            mon_w: i32,
+            mon_h: i32,
+            buttons: &[&str],
+        ) {
+            let w = window.width();
+            let h = window.height();
+            assert!(
+                w > 0 && w <= mon_w && h > 0 && h <= mon_h,
+                "window {:?} size {w}x{h} exceeds monitor {mon_w}x{mon_h}",
+                window.title()
+            );
+            for label in buttons {
+                let button = find_button(search_root, label);
+                let bounds = button
+                    .compute_bounds(window)
+                    .unwrap_or_else(|| panic!("no bounds for button '{label}'"));
+                let (x, y, bw, bh) = (bounds.x(), bounds.y(), bounds.width(), bounds.height());
+                assert!(
+                    x >= -0.5 && y >= -0.5 && x + bw <= w as f32 + 1.0 && y + bh <= h as f32 + 1.0,
+                    "button '{label}' bounds ({x},{y},{bw}x{bh}) outside {:?} ({w}x{h}) on monitor {mon_w}x{mon_h}",
+                    window.title()
+                );
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let mut account = Account::new("laptop@example.com", "Laptop User");
+        account.id = Some(database.save_account(&account).unwrap());
+        let long_body = (1..=120)
+            .map(|i| format!("Line {i}: This is a quoted email line that would previously stretch the compose window past the bottom edge."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let many_recipients = (1..=15)
+            .map(|i| format!("recipient{i}@example.com"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut long_message = Message::demo_messages().remove(0);
+        long_message.account_id = account.id;
+        long_message.folder = "Inbox".into();
+        long_message.subject =
+            "Quarterly laptop resolution check with a fairly long subject line".into();
+        long_message.recipients = many_recipients;
+        long_message.body = long_body;
+        long_message.body_html = None;
+        long_message.attachments.clear();
+        let mut messages = vec![long_message.clone()];
+        database.upsert_messages(&messages).unwrap();
+        messages = database.list_messages(None, "Inbox").unwrap();
+        let msg = messages[0].clone();
+
+        let (default_w, default_h) = main_window_default_size();
+        let status = gtk::Label::new(Some("Ready"));
+        status.add_css_class("mail-status");
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status.set_max_width_chars(36);
+        let (header, _compose, _refresh, _settings, navigation, undo_button) =
+            build_header(&status);
+        let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let sidebar_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&sidebar)
+            .build();
+        let message_list = gtk::ListBox::new();
+        message_list.set_selection_mode(gtk::SelectionMode::Multiple);
+        let middle = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let (filter_bar, search_entry, _filter_btn, empty_trash_button) = build_filter_bar();
+        let (selection_bar, selection_count, ..) = build_selection_bar();
+        middle.append(&filter_bar);
+        middle.append(&selection_bar);
+        middle.append(
+            &gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vexpand(true)
+                .child(&message_list)
+                .build(),
+        );
+        let reader = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        reader.set_vexpand(true);
+        let main_window = adw::ApplicationWindow::builder()
+            .title("Laptop layout test")
+            .default_width(default_w)
+            .default_height(default_h)
+            .build();
+        let content = gtk::Paned::new(gtk::Orientation::Horizontal);
+        content.set_start_child(Some(&sidebar_scroll));
+        content.set_resize_start_child(false);
+        content.set_shrink_start_child(true);
+        content.set_resize_end_child(true);
+        content.set_shrink_end_child(true);
+        let shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        shell.append(&header);
+        shell.append(&content);
+        main_window.set_content(Some(&shell));
+
+        let (monitor_sender, _) = async_channel::unbounded();
+        let (outbox_sender, _) = async_channel::unbounded();
+        let mut prefs = preferences::Preferences::default();
+        prefs.sidebar_width = 380;
+        prefs.message_list_width = 750;
+        let state = Rc::new(AppState {
+            window: main_window.clone(),
+            database,
+            accounts: RefCell::new(vec![account]),
+            preferences: RefCell::new(prefs),
+            folders: RefCell::new(Vec::new()),
+            messages: RefCell::new(messages),
+            sidebar,
+            sidebar_structure: RefCell::new(None),
+            sidebar_rows: RefCell::new(Vec::new()),
+            message_list,
+            displayed_messages: RefCell::new(Vec::new()),
+            displayed_date_format: RefCell::new(String::new()),
+            refreshing_selection: Cell::new(false),
+            middle: middle.clone(),
+            sidebar_scroll,
+            reader,
+            reader_snapshot: RefCell::new(None),
+            navigation,
+            search_entry,
+            empty_trash_button,
+            search_results: RefCell::new(None),
+            search_generation: Cell::new(0),
+            search_pending: Cell::new(false),
+            cache_load_generation: Cell::new(0),
+            cache_load_pending: Cell::new(false),
+            scope: RefCell::new(MailScope::Unified("Inbox".into())),
+            search_filters: RefCell::new(SearchFilters::default()),
+            selected_message: RefCell::new(Some(msg.id)),
+            read_dwell_generation: Cell::new(0),
+            calendar_sync_busy: Cell::new(false),
+            calendar_sync_status: RefCell::new(String::new()),
+            planner: RefCell::new(None),
+            account_expanded: RefCell::new(HashMap::new()),
+            narrow_mode: Cell::new(false),
+            mobile_mode: Cell::new(false),
+            sidebar_revealed: Cell::new(false),
+            allowed_remote_images: RefCell::new(HashSet::new()),
+            monitor_sender,
+            monitor_stops: RefCell::new(HashMap::new()),
+            outbox_sender,
+            outbox_stops: RefCell::new(HashMap::new()),
+            status,
+            selection_bar,
+            selection_count,
+            selected_messages: RefCell::new(HashSet::new()),
+            selection_anchor: Cell::new(None),
+            undo_button,
+            undo_action: RefCell::new(None),
+            undo_send: RefCell::new(None),
+            undo_send_generation: Cell::new(0),
+            server_search: gtk::Button::new(),
+            auto_backup_running: Cell::new(false),
+            undo_generation: Cell::new(0),
+            load_more: gtk::Button::new(),
+            message_offset: Cell::new(0),
+            has_more_messages: Cell::new(false),
+            demo_mode: true,
+        });
+        let reader_pane = build_middle_and_reader(state.clone(), &middle);
+        content.set_end_child(Some(&reader_pane));
+        let applying_layout = Rc::new(Cell::new(false));
+        let last_width = Rc::new(Cell::new(0));
+        render_sidebar(&state);
+        render_messages(&state, "");
+        render_reader(&state, Some(msg.clone()));
+        set_status(
+            &state,
+            "Synchronising a very long status message with detailed IMAP server diagnostics that previously pushed the entire Omarchy Mail main window past the laptop edge",
+        );
+        state.window.present();
+        pump(Duration::from_millis(250));
+        let actual_w = state.window.width();
+        apply_responsive_layout(&state, actual_w);
+        clamp_panes_for_width(
+            &state,
+            &content,
+            &reader_pane,
+            actual_w,
+            &applying_layout,
+            &last_width,
+        );
+        pump(Duration::from_millis(250));
+        assert_dialog_and_buttons_fit(
+            state.window.upcast_ref(),
+            state.reader.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Reply", "Reply all", "Forward", "Archive", "Delete"],
+        );
+        save_shot(&state.window, "laptop-reader");
+
+        let find_toplevel = |title: &str| {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.title().as_deref() == Some(title))
+                .unwrap_or_else(|| panic!("window '{title}' not found"))
+        };
+
+        // 1. Reply to 120-line email
+        open_compose_with_context(
+            state.clone(),
+            Some(ComposeContext::Reply {
+                message: msg.clone(),
+                reply_all: false,
+            }),
+        );
+        pump(Duration::from_millis(250));
+        let reply_win = find_toplevel("New message");
+        let to_entry = find_widget::<gtk::Entry>(reply_win.upcast_ref(), &|entry| {
+            entry.placeholder_text().as_deref() == Some("Recipients")
+        })
+        .expect("To entry in composer");
+        assert!(
+            to_entry
+                .last_child()
+                .and_downcast::<gtk::Popover>()
+                .is_some(),
+            "address suggestions popover must remain last_child of To entry"
+        );
+        assert_dialog_and_buttons_fit(
+            &reply_win,
+            reply_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Attach file", "Save draft", "Cancel", "Send later…", "Send"],
+        );
+        save_shot(&reply_win, "laptop-reply");
+        reply_win.close();
+        pump(Duration::from_millis(100));
+
+        // 2. Reply all with Bcc toggled open
+        open_compose_with_context(
+            state.clone(),
+            Some(ComposeContext::Reply {
+                message: msg.clone(),
+                reply_all: true,
+            }),
+        );
+        pump(Duration::from_millis(250));
+        let reply_all_win = find_toplevel("New message");
+        let bcc_toggle = find_widget::<gtk::ToggleButton>(reply_all_win.upcast_ref(), &|b| {
+            b.label().as_deref() == Some("Bcc")
+        })
+        .unwrap();
+        bcc_toggle.set_active(true);
+        pump(Duration::from_millis(200));
+        assert_dialog_and_buttons_fit(
+            &reply_all_win,
+            reply_all_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Attach file", "Save draft", "Cancel", "Send later…", "Send"],
+        );
+        save_shot(&reply_all_win, "laptop-reply-all");
+        reply_all_win.close();
+        pump(Duration::from_millis(100));
+
+        // 3. Settings
+        open_settings(state.clone());
+        pump(Duration::from_millis(250));
+        let settings_win = find_toplevel("Omarchy Mail settings");
+        assert_dialog_and_buttons_fit(
+            &settings_win,
+            settings_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Close", "Save Changes"],
+        );
+        save_shot(&settings_win, "laptop-settings");
+        settings_win.close();
+        pump(Duration::from_millis(100));
+
+        // 4. Add email account with Connection details expanded
+        open_account_dialog(state.clone());
+        pump(Duration::from_millis(200));
+        let add_win = find_toplevel("Add email account");
+        if let Some(expander) = find_widget::<gtk::Expander>(add_win.upcast_ref(), &|e| {
+            e.label().as_deref() == Some("Connection details")
+        }) {
+            expander.set_expanded(true);
+        }
+        pump(Duration::from_millis(250));
+        assert_dialog_and_buttons_fit(
+            &add_win,
+            add_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Cancel", "Add account"],
+        );
+        save_shot(&add_win, "laptop-add-account");
+        add_win.close();
+        pump(Duration::from_millis(100));
+
+        // 5. Edit email account with Connection details expanded
+        let existing_account = state.accounts.borrow()[0].clone();
+        open_account_editor(state.clone(), existing_account);
+        pump(Duration::from_millis(200));
+        let edit_win = find_toplevel("Edit email account");
+        if let Some(expander) = find_widget::<gtk::Expander>(edit_win.upcast_ref(), &|e| {
+            e.label().as_deref() == Some("Connection details")
+        }) {
+            expander.set_expanded(true);
+        }
+        pump(Duration::from_millis(250));
+        assert_dialog_and_buttons_fit(
+            &edit_win,
+            edit_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Cancel", "Check IMAP connection", "Save changes"],
+        );
+        edit_win.close();
+        pump(Duration::from_millis(100));
+
+        // 6. Planner (Month and Week views)
+        open_planner_window(state.clone(), PlannerTab::Calendar, None);
+        pump(Duration::from_millis(250));
+        let (planner, _) = live_planner(&state).unwrap();
+        let planner_win: gtk::Window = planner.clone().upcast();
+        assert_dialog_and_buttons_fit(
+            &planner_win,
+            planner_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Cancel", "New event"],
+        );
+        save_shot(&planner_win, "laptop-planner-month");
+        let views = find_widget::<gtk::DropDown>(planner_win.upcast_ref(), &|d| {
+            d.tooltip_text().as_deref() == Some("Calendar view")
+        })
+        .unwrap();
+        views.set_selected(1);
+        pump(Duration::from_millis(250));
+        assert_dialog_and_buttons_fit(
+            &planner_win,
+            planner_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Cancel", "New event"],
+        );
+
+        // 7. Calendar event dialog with both calendars revealed
+        open_calendar_event_dialog(
+            state.clone(),
+            planner_win.clone(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        pump(Duration::from_millis(200));
+        let event_win = find_toplevel("New calendar event");
+        let mut revealers = Vec::<gtk::Revealer>::new();
+        collect_widgets(event_win.upcast_ref(), &mut revealers);
+        for revealer in revealers {
+            revealer.set_reveal_child(true);
+        }
+        pump(Duration::from_millis(250));
+        assert_dialog_and_buttons_fit(
+            &event_win,
+            event_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Cancel", "Save event"],
+        );
+        event_win.close();
+        pump(Duration::from_millis(100));
+
+        // 8. Todo dialog with due date calendar revealed
+        open_todo_dialog(state.clone(), planner_win.clone(), None, false, None);
+        pump(Duration::from_millis(200));
+        let todo_win = find_toplevel("New todo");
+        let mut todo_revealers = Vec::<gtk::Revealer>::new();
+        collect_widgets(todo_win.upcast_ref(), &mut todo_revealers);
+        for revealer in todo_revealers {
+            revealer.set_reveal_child(true);
+        }
+        pump(Duration::from_millis(250));
+        assert_dialog_and_buttons_fit(
+            &todo_win,
+            todo_win.upcast_ref(),
+            mon_w,
+            mon_h,
+            &["Cancel", "Add to calendar", "Save todo"],
+        );
+        todo_win.close();
+        planner_win.close();
+        state.window.close();
+        pump(Duration::from_millis(100));
     }
 }

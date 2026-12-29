@@ -136,10 +136,13 @@ window.omarchy-mail-window {{
 .mail-reader-subject {{ color: @om-light-foreground; font-size: 1.5em; font-weight: 700; }}
 .mail-reader-sender {{ color: @om-light-foreground; font-weight: 700; }}
 .mail-reader-meta {{ color: @om-muted; }}
+.mail-reader-actions button {{ min-height: 30px; padding: 4px 10px; }}
 button.planner-event {{ min-width: 0; min-height: 0; padding: 2px 0; }}
 button.planner-event:hover {{ background: alpha(@om-selection, 0.5); }}
 .planner-personal {{ color: @om-accent; }}
 .planner-subscription {{ color: @om-yellow; }}
+.planner-day-cell {{ min-height: 60px; border-bottom: 1px solid alpha(@om-muted, 0.17); padding: 6px 8px; }}
+.planner-day-cell > * {{ min-width: 0; }}
 .mail-reader-body {{ color: @om-foreground; font-size: 1.03em; line-height: 1.5; background: transparent; border: none; padding: 0; }}
 entry.planner-time-segment, entry.planner-time-segment text {{ min-width: 0; min-height: 0; padding: 0; margin: 0; border: none; border-radius: 0; background: transparent; box-shadow: none; outline: none; font-family: monospace; }}
 .planner-time-separator {{ padding: 0; margin: 0; font-family: monospace; }}
@@ -152,8 +155,10 @@ entry.planner-time-segment, entry.planner-time-segment text {{ min-width: 0; min
 .mail-html-blockquote {{ border-left: 3px solid alpha(@om-muted, 0.45); color: @om-muted; }}
 .mail-format-button {{ min-width: 30px; min-height: 30px; padding: 3px 8px; }}
 .mail-format-button:hover {{ background: alpha(@om-selection, 0.7); }}
-.mail-compose-body {{ background: alpha(@om-darker-background, 0.32); border: 1px solid alpha(@om-muted, 0.24); border-radius: 10px; color: @om-foreground; }}
-.mail-compose-body:focus {{ border-color: alpha(@om-accent, 0.82); }}
+.mail-compose-body-scroll {{ background: alpha(@om-darker-background, 0.32); border: 1px solid alpha(@om-muted, 0.24); border-radius: 10px; }}
+.mail-compose-body-scroll:focus-within {{ border-color: alpha(@om-accent, 0.82); }}
+.mail-compose-body {{ background: transparent; border: none; color: @om-foreground; }}
+.mail-compose-body text {{ background: transparent; color: @om-foreground; }}
 .mail-compose-toolbar {{ border-top: 1px solid alpha(@om-muted, 0.2); padding-top: 10px; }}
 #message-search:focus {{ border-color: alpha(@om-accent, 0.82); }}
 .mail-settings-signature {{ background: alpha(@om-dark-background, 0.35); border: 1px solid alpha(@om-muted, 0.22); border-radius: 7px; padding: 5px 7px; }}

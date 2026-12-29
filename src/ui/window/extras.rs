@@ -31,7 +31,7 @@ pub(super) fn confirm(
         .transient_for(parent)
         .modal(true)
         .title(title)
-        .default_width(420)
+        .default_width(dialog_default_width(parent, 420))
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
     for margin in [24] {
@@ -326,11 +326,12 @@ fn pick_date_time(
     action: &str,
     on_pick: impl Fn(DateTime<Local>) + 'static,
 ) {
+    let (dialog_w, max_h) = dialog_default_size(parent, 420, 480);
     let dialog = adw::Window::builder()
         .transient_for(parent)
         .modal(true)
         .title(title)
-        .default_width(420)
+        .default_width(dialog_w)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     for margin in [22] {
@@ -343,8 +344,16 @@ fn pick_date_time(
     let (date_row, calendar, _) =
         planner_date_picker(title, false, "day-month-24-hour", Some(tomorrow));
     let (time_row, hour, minute) = planner_time_picker("Time", "08:00");
-    root.append(&date_row);
-    root.append(&time_row);
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    form.append(&date_row);
+    form.append(&time_row);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height((max_h - 120).max(160))
+        .child(&form)
+        .build();
+    root.append(&scroll);
     let error = gtk::Label::new(None);
     error.add_css_class("mail-danger");
     error.set_xalign(0.0);
@@ -748,7 +757,7 @@ fn render_invitation(
         }
         buttons.append(&status);
     }
-    banner.append(&buttons);
+    banner.append(&horizontal_action_strip(&buttons));
 }
 
 fn add_invite_to_calendar(state: &Rc<AppState>, message: &Message, invite: &Invite) {
@@ -1332,7 +1341,7 @@ pub(super) fn pick_send_later(window: &adw::Window, on_pick: impl Fn(DateTime<Lo
         .transient_for(window)
         .modal(true)
         .title("Send later")
-        .default_width(360)
+        .default_width(dialog_default_width(window, 360))
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
     for margin in [20] {
@@ -1507,7 +1516,7 @@ fn render_week(
     for offset in 0..7 {
         let date = start + chrono::Duration::days(offset);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        column.add_css_class("mail-message-row");
+        column.add_css_class("planner-day-cell");
         column.set_vexpand(true);
         let heading = gtk::Label::new(Some(&date.format("%a %-d").to_string()));
         heading.add_css_class("mail-section-label");
@@ -1555,7 +1564,12 @@ fn render_week(
         column.add_controller(click);
         grid.attach(&column, offset as i32, 0, 1, 1);
     }
-    container.append(&grid);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&grid)
+        .build();
+    container.append(&scroll);
 }
 
 fn render_agenda(
@@ -1621,6 +1635,7 @@ pub(super) fn build_calendar_page(state: Rc<AppState>, window: adw::Window) -> g
     let label = gtk::Label::new(None);
     label.set_hexpand(true);
     label.set_xalign(0.5);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     label.add_css_class("mail-reader-subject");
     let next = gtk::Button::with_label("›");
     next.set_tooltip_text(Some("Next"));
@@ -1637,7 +1652,7 @@ pub(super) fn build_calendar_page(state: Rc<AppState>, window: adw::Window) -> g
     ] {
         controls.append(widget);
     }
-    page.append(&controls);
+    page.append(&horizontal_action_strip(&controls));
     let legend = gtk::Label::new(Some(
         "● Personal (iCloud / Google)    ◆ Subscriptions (read-only) · double-click a day to add an event",
     ));
@@ -1747,12 +1762,13 @@ pub(super) fn open_event_details(
     event: &PlannerEvent,
     format: &str,
 ) {
+    let (dialog_w, dialog_h) = dialog_default_size(parent, 520, 420);
     let dialog = gtk::Window::builder()
         .title("Event details")
         .transient_for(parent)
         .modal(true)
-        .default_width(520)
-        .default_height(420)
+        .default_width(dialog_w)
+        .default_height(dialog_h)
         .build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
     for margin in [20] {
